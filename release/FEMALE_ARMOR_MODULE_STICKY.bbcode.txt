@@ -1,0 +1,7 @@
+[b]Female Armor Module 3.1: armors can now be dyed![/b]
+
+• Enable both [i]Female Armor Module[/i] and [i]Female Armor Module Dyes[/i].
+• With [url=https://www.nexusmods.com/crimsondesert/mods/837]Character Creator[/url]: needs 9.1.25 or newer. Without it: also install [i]Female Armor Module - Hide Cloaks Without CC[/i].
+• Use it instead of Female Armor Fit, not with it. Remove old versions and Cloak Remover.
+
+Found a problem? Please post the exact item name and a screenshot.

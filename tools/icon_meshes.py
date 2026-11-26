@@ -20,6 +20,7 @@ import lz4.block
 import numpy as np
 from PIL import Image
 
+import game_dlc
 import game_files
 import pac
 from iris_colours import raw
@@ -31,6 +32,11 @@ _names = {}
 def _load_index():
     if not _paths:
         for e in game_files.entries(r'^character/(model|modelproperty|texture|bin__/prefab)/'):
+            path = e['path'].lower()
+            _paths[path] = e
+            _names.setdefault(path[path.rfind('/') + 1:], []).append(e)
+        # The DLC's own files too (its armor).
+        for e in game_dlc.entries(r'^character/(model|modelproperty|texture|bin__/prefab)/'):
             path = e['path'].lower()
             _paths[path] = e
             _names.setdefault(path[path.rfind('/') + 1:], []).append(e)

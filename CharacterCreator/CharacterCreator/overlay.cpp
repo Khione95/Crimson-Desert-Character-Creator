@@ -114,6 +114,38 @@ static bool g_sawKeyMessages = false;
 static volatile LONG g_rawKeyCount = 0;
 static volatile LONG g_legacyKeyCount = 0;
 
+// When the menu was last drawn, when it was opened, when the game last showed a frame.
+// The menu takes the keyboard only while it is really on screen: where it cannot be drawn
+// (frame generation shows frames the menu is not on; an HDR screen whose shader failed)
+// it "opened" unseen and the game got no keys until the hotkey was pressed again. Told
+// only while the game shows frames: minimised or paused it shows none, and the menu stays.
+static volatile LONG g_drawnAt = 0, g_shownAt = 0, g_presentAt = 0, g_notDrawnLogged = 0, g_closeAsked = 0;
+
+static bool MenuOnScreen()
+{
+    if (!g_visible)
+        return false;
+
+    DWORD now = GetTickCount();
+
+    if ((LONG)(now - (DWORD)g_drawnAt) < 1000 || (LONG)(now - (DWORD)g_shownAt) < 1500 || (LONG)(now - (DWORD)g_presentAt) > 500)
+        return true;
+
+    // Open, frames shown, but not drawn for a second: the plugin's own thread closes the
+    // editor (keeping what was changed); the keys are the game's from here.
+    InterlockedExchange(&g_closeAsked, 1);
+
+    if (InterlockedExchange(&g_notDrawnLogged, 1) == 0)
+        Log("overlay: the editor is open but cannot be drawn (frame generation, or another overlay holds the picture) - closed, the keys are the game's again");
+
+    return false;
+}
+
+bool OverlayCloseAsked()
+{
+    return InterlockedExchange(&g_closeAsked, 0) != 0 && g_visible;
+}
+
 static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
@@ -122,7 +154,11 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         InterlockedIncrement(&g_legacyKeyCount);
     }
 
-    if (g_visible)
+    // A key let go always reaches the game: kept from it, a key held as the editor opened
+    // stayed "down" in the game (the character kept walking until it was tapped again).
+    bool release = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+
+    if (!release && MenuOnScreen())
     {
         if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
         {
@@ -157,6 +193,10 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 if (down && !g_sawKeyMessages && g_key)
                     g_key(raw.data.keyboard.VKey);
 
+                // A key let go reaches the game (see above); a key pressed is the editor's.
+                if (!down)
+                    return CallWindowProcW(g_originalWndProc, hwnd, msg, wParam, lParam);
+
                 return DefWindowProcW(hwnd, msg, wParam, lParam);
             }
         }
@@ -180,13 +220,29 @@ void OverlayInputStats(long* keyMessages, long* rawKeys)
     *rawKeys = g_rawKeyCount;
 }
 
+// The game's window: its procedure replaced by ours. Again for a new window (the game
+// makes one when the display mode changes; before, only the first one was ever listened
+// to and the editor's keys were dead after that). Not again on the same window when another
+// procedure stands there: that one may pass its messages on to ours, and ours put on top
+// of it would call itself without end. The procedure the window had is known before ours
+// takes its place: a message arriving in between was lost.
 static void HookWindow(HWND window)
 {
-    if (g_window || !window)
+    if (!window || window == g_window)
         return;
 
+    WNDPROC current = (WNDPROC)GetWindowLongPtrW(window, GWLP_WNDPROC);
+
+    if (!current || current == OverlayWndProc)
+        return;
+
+    g_originalWndProc = current;
+    WNDPROC before = (WNDPROC)SetWindowLongPtrW(window, GWLP_WNDPROC, (LONG_PTR)OverlayWndProc);
+
+    if (before && before != OverlayWndProc)
+        g_originalWndProc = before;
+
     g_window = window;
-    g_originalWndProc = (WNDPROC)SetWindowLongPtrW(window, GWLP_WNDPROC, (LONG_PTR)OverlayWndProc);
     Log("overlay: listening to game window %p", window);
 }
 
@@ -470,6 +526,7 @@ static bool RenderDirect(IDXGISwapChain* self)
             TRACE_STEP("menu");
             OverlayDrawContext ctx = { g_rs.dc, g_rs.write, g_rs.width, g_rs.height, (unsigned)g_generation };
             g_draw(ctx);
+            InterlockedExchange(&g_drawnAt, (LONG)GetTickCount());
 
             TRACE_STEP("end draw");
             step = "draw";
@@ -726,6 +783,7 @@ static bool RenderComposite(IDXGISwapChain* self)
             g_rs.dc->Clear(D2D1::ColorF(0, 0, 0, 0));
             OverlayDrawContext ctx = { g_rs.dc, g_rs.write, g_rs.width, g_rs.height, (unsigned)g_generation };
             g_draw(ctx);
+            InterlockedExchange(&g_drawnAt, (LONG)GetTickCount());
             g_rs.dc->EndDraw();
             g_rs.dc->SetTarget(NULL);
         }
@@ -918,6 +976,7 @@ static void Follow(IDXGISwapChain* self)
 // generation and some other mods present with Present1).
 static void BeforePresent(IDXGISwapChain* self)
 {
+    InterlockedExchange(&g_presentAt, (LONG)GetTickCount());
     AcquireSRWLockExclusive(&g_renderLock);
 
     if (!g_rs.ready && !g_rs.failed)
@@ -1649,6 +1708,9 @@ void OverlaySetVisible(bool visible)
 {
     if (visible && !g_visible)
         InterlockedExchange(&g_traceFrames, 3);
+
+    if (visible)
+        InterlockedExchange(&g_shownAt, (LONG)GetTickCount());
 
     InterlockedExchange(&g_visible, visible ? 1 : 0);
 }

@@ -140,10 +140,17 @@ static const char DEFAULT_INI[] =
     ";   Set 0 when another mod handles gliding.\r\n"
     "; TwoHandGrip - a woman holds a two-handed sword in the right hand for\r\n"
     ";   Kliff's attacks and in the left for her own moves.\r\n"
+    "; CameraHeight - the camera frames each body and height as it frames\r\n"
+    ";   default Kliff. Set 0 to leave the camera's height to the game.\r\n"
+    "; HeelFix - a woman's heeled boots keep her feet on the ground (her heel\r\n"
+    ";   offsets built again a moment after each load; the idea is AerowynX's,\r\n"
+    ";   from Heroine of Pywel). Set 0 when another mod fixes heels.\r\n"
     "\r\n"
     "[Fixes]\r\n"
     "Glide = 1\r\n"
-    "TwoHandGrip = 1\r\n";
+    "TwoHandGrip = 1\r\n"
+    "CameraHeight = 1\r\n"
+    "HeelFix = 1\r\n";
 
 // The [Fixes] part of the default ini, added to an ini made by an older
 // version that has no [Fixes] section yet.
@@ -155,10 +162,17 @@ static const char FIXES_INI[] =
     ";   Set 0 when another mod handles gliding.\r\n"
     "; TwoHandGrip - a woman holds a two-handed sword in the right hand for\r\n"
     ";   Kliff's attacks and in the left for her own moves.\r\n"
+    "; CameraHeight - the camera frames each body and height as it frames\r\n"
+    ";   default Kliff. Set 0 to leave the camera's height to the game.\r\n"
+    "; HeelFix - a woman's heeled boots keep her feet on the ground (her heel\r\n"
+    ";   offsets built again a moment after each load; the idea is AerowynX's,\r\n"
+    ";   from Heroine of Pywel). Set 0 when another mod fixes heels.\r\n"
     "\r\n"
     "[Fixes]\r\n"
     "Glide = 1\r\n"
-    "TwoHandGrip = 1\r\n";
+    "TwoHandGrip = 1\r\n"
+    "CameraHeight = 1\r\n"
+    "HeelFix = 1\r\n";
 
 static char g_iniPath[MAX_PATH] = "";
 
@@ -175,14 +189,18 @@ static void WriteDefault(const char* path)
     if (!f)
         return;
 
-    fwrite(DEFAULT_INI, 1, sizeof(DEFAULT_INI) - 1, f);
+    // The Barber edition has no keys: only the fixes, without their first empty line.
+    if (CC_BARBER)
+        fwrite(FIXES_INI + 2, 1, sizeof(FIXES_INI) - 3, f);
+    else
+        fwrite(DEFAULT_INI, 1, sizeof(DEFAULT_INI) - 1, f);
+
     fclose(f);
     Log("hotkeys: wrote the default %s", path);
 }
 
-void HotkeysLoad(const char* pluginFolder)
+void FixesLoad(const char* pluginFolder)
 {
-    static const char* const ENTRIES[CHARACTER_COUNT] = { "Kliff", "Damiane", "Oongka" };
     char path[MAX_PATH];
     sprintf_s(path, "%s\\CharacterCreator.ini", pluginFolder);
     WriteDefault(path);
@@ -202,6 +220,14 @@ void HotkeysLoad(const char* pluginFolder)
             Log("hotkeys: added the [Fixes] section to %s", path);
         }
     }
+}
+
+void HotkeysLoad(const char* pluginFolder)
+{
+    static const char* const ENTRIES[CHARACTER_COUNT] = { "Kliff", "Damiane", "Oongka" };
+    char path[MAX_PATH];
+    FixesLoad(pluginFolder);
+    strcpy_s(path, g_iniPath);
 
     for (int ch = 0; ch < CHARACTER_COUNT; ++ch)
     {

@@ -111,8 +111,39 @@ def read(entry):
     if entry['compression'] == 'None' or entry['packed'] == entry['size']:
         return data
     if entry['compression'] == 'Partial':
-        return unpack_sections(data)
+        return unpack_dds(data) if data[:4] == b'DDS ' else unpack_sections(data)
     return lz4.block.decompress(data, uncompressed_size=entry['size'])
+
+
+# Bytes per 4x4 block of the block formats (DDS fourCC, or DX10's DXGI format).
+BLOCK_BYTES = {b'DXT1': 8, b'ATI1': 8, b'BC4U': 8, b'BC4S': 8, b'DXT3': 16, b'DXT5': 16, b'ATI2': 16, b'BC5U': 16, b'BC5S': 16}
+DXGI_BLOCK_BYTES = {70: 8, 71: 8, 72: 8, 79: 8, 80: 8, 81: 8, 73: 16, 74: 16, 75: 16, 76: 16, 77: 16, 78: 16,
+                    82: 16, 83: 16, 84: 16, 94: 16, 95: 16, 96: 16, 97: 16, 98: 16, 99: 16}
+
+
+def unpack_dds(data):
+    """"Partial" textures: the header's reserved words (at 0x20) hold the stored
+    size of the first mip levels; a level stored smaller than it is LZ4
+    compressed, the levels after them are plain. Returned all plain, the words 0."""
+    height, width, mips = struct.unpack_from('<II', data, 12) + struct.unpack_from('<I', data, 28)
+    fourcc = data[84:88]
+    start = 148 if fourcc == b'DX10' else 128
+    block = DXGI_BLOCK_BYTES.get(struct.unpack_from('<I', data, 128)[0]) if fourcc == b'DX10' else BLOCK_BYTES.get(fourcc)
+    if block is None:
+        raise ValueError('a Partial texture of a format not known here')
+    out = bytearray(data[:start])
+    pos = start
+    for level in range(max(mips, 1)):
+        size = max(1, (max(width >> level, 1) + 3) // 4) * max(1, (max(height >> level, 1) + 3) // 4) * block
+        stored = struct.unpack_from('<I', data, 32 + level * 4)[0] if level < 11 else 0
+        if stored and stored < size:
+            out += lz4.block.decompress(data[pos:pos + stored], uncompressed_size=size)
+            pos += stored
+        else:
+            out += data[pos:pos + size]
+            pos += size
+    out[32:76] = bytes(44)
+    return bytes(out)
 
 
 def unpack_sections(data):

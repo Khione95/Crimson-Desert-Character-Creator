@@ -287,6 +287,8 @@ static void Run(const char* line)
         if (sscanf_s(line, "%*s %d %d %d", &slider, &value, &print) >= 2)
             FaceResearchTest(slider, value, print);
     }
+    else if (strcmp(kind, "bodyrule") == 0 && n == 2)
+        BodyResearchRule(g_character, a);
     else if (strcmp(kind, "findowner") == 0)
         ResearchFindOwner(GameMainController());
     else if (strcmp(kind, "menu") == 0)

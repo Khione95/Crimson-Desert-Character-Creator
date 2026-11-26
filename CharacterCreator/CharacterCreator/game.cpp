@@ -1,11 +1,13 @@
 #include "pch.h"
 #include "game.h"
+#include "heels.h"
 #include "identity.h"
 #include "menu.h"
 #include "eyes.h"
 #include "addresses.h"
 #include "log.h"
 #include "switches.h"
+#include "underwear.h"
 
 #include "MinHook.h"
 
@@ -46,9 +48,9 @@ static QueueMeshChangeFn g_queueMeshChange = NULL;
 static RebuildFn g_rebuildRaw = NULL;
 static RebuildFn g_originalRebuild = NULL;
 
-// The holder the game last passed to Rebuild, for each controller.
+// The holder the game last passed to Rebuild, for each controller, and when.
 static const int REBUILD_HOLDERS = 64;
-static struct { uintptr_t controller, holder; } g_rebuildHolders[REBUILD_HOLDERS];
+static struct { uintptr_t controller, holder; DWORD at; } g_rebuildHolders[REBUILD_HOLDERS];
 static SRWLOCK g_rebuildLock = SRWLOCK_INIT;
 static int g_rebuildNext = 0;
 static volatile LONG g_holderMissingLogged = 0;
@@ -60,12 +62,14 @@ static void RememberHolder(uintptr_t controller, uintptr_t holder)
 
     AcquireSRWLockExclusive(&g_rebuildLock);
     bool known = false;
+    DWORD now = GetTickCount();
 
     for (auto& e : g_rebuildHolders)
         if (e.controller == controller)
         {
             known = e.holder != 0;
             e.holder = holder;
+            e.at = now;
             ReleaseSRWLockExclusive(&g_rebuildLock);
 
             if (!known)
@@ -74,10 +78,40 @@ static void RememberHolder(uintptr_t controller, uintptr_t holder)
             return;
         }
 
-    g_rebuildHolders[g_rebuildNext] = { controller, holder };
+    g_rebuildHolders[g_rebuildNext] = { controller, holder, now };
     g_rebuildNext = (g_rebuildNext + 1) % REBUILD_HOLDERS;
     ReleaseSRWLockExclusive(&g_rebuildLock);
     Log("rebuild: the game's holder for controller %016llX is %016llX", (unsigned long long)controller, (unsigned long long)holder);
+}
+
+// A controller gone (or another one at its address): its holder is not used again.
+static void ForgetHolder(uintptr_t controller)
+{
+    AcquireSRWLockExclusive(&g_rebuildLock);
+
+    for (auto& e : g_rebuildHolders)
+        if (e.controller == controller)
+            e = {};
+
+    ReleaseSRWLockExclusive(&g_rebuildLock);
+}
+
+#if CC_BARBER
+static void ForgetBarberAsk(uintptr_t controller);
+#endif
+
+// When the game last rebuilt this controller itself, 0 if never seen.
+static DWORD GameRebuiltAt(uintptr_t controller)
+{
+    DWORD at = 0;
+    AcquireSRWLockShared(&g_rebuildLock);
+
+    for (const auto& e : g_rebuildHolders)
+        if (e.controller == controller)
+            at = e.at;
+
+    ReleaseSRWLockShared(&g_rebuildLock);
+    return at;
 }
 
 static bool SafeRead(uintptr_t address, void* out, size_t size);
@@ -85,6 +119,7 @@ static bool SafeRead(uintptr_t address, void* out, size_t size);
 // The holder is the character's AppearanceTableData, which the controller
 // keeps at +0x138 from the start (NPCs that never saw a barber have theirs):
 // without a Rebuild seen yet (the game calls it only at the barber), that one.
+// A remembered one is used only while it still is such a table.
 static const size_t APPEARANCE_TABLE = 0x138;
 
 static uintptr_t HolderOf(uintptr_t controller)
@@ -101,6 +136,9 @@ static uintptr_t HolderOf(uintptr_t controller)
     uintptr_t own = 0, vtable = 0;
     uintptr_t tableVtable = AddressOf(ADDR_APPEARANCETABLEVTABLE);
 
+    if (holder && tableVtable && (!SafeRead(holder, &vtable, sizeof(vtable)) || vtable != tableVtable))
+        holder = 0;
+
     if (!holder && tableVtable && SafeRead(controller + APPEARANCE_TABLE, &own, sizeof(own)) && own &&
         SafeRead(own, &vtable, sizeof(vtable)) && vtable == tableVtable)
         holder = own;
@@ -108,8 +146,13 @@ static uintptr_t HolderOf(uintptr_t controller)
     return holder;
 }
 
+static volatile LONG g_gameRebuildLogged = 0;
+
 static void __fastcall HookedRebuild(uintptr_t controller, uintptr_t holder)
 {
+    if (InterlockedExchange(&g_gameRebuildLogged, 1) == 0)
+        Log("rebuild: the game rebuilds a controller on thread %lu", GetCurrentThreadId());
+
     RememberHolder(controller, holder);
     g_originalRebuild(controller, holder);
 }
@@ -120,8 +163,363 @@ static bool SetDecorationValue(uintptr_t controller, uint32_t index, uint8_t val
     return g_setDecorationRaw(controller, index, v, 0);
 }
 
+// ---------------------------------------------------------------------------
+// The render context of the thread a rebuild runs on. Since the game update of
+// 2026-11-13 a rebuild after appearance values changed updates the materials at
+// once, through the calling thread's render context: a byte of the game's own
+// thread storage (the exe's TLS block) is the thread's slot among the render
+// manager's contexts. While a world loads, the context of the thread CC works on
+// is not made yet (its entry is still garbage), and a rebuild then crashed the
+// game (rva 40719F0 on build 6AF5D198, 2026-11-13). So CC rebuilds only when that
+// context is a real object of the game (or the thread has no slot: the game's own
+// other way), and otherwise keeps the rebuild for that character's next update.
+// The check is found by the game's own code that makes it, so another build finds
+// it again; without it, rebuilds go as before.
+// ---------------------------------------------------------------------------
+
+static bool g_contextKnown = false;
+static uint32_t g_contextFlag = 0, g_contextSlot = 0, g_contextArray = 0;
+static uintptr_t g_contextManager = 0;      // the global that holds the render manager
+static uintptr_t g_mainThreadIdAt = 0;      // the global that holds the game's main thread id
+static uintptr_t g_imageEnd = 0;
+static volatile LONG g_contextWaitLogged = 0, g_contextDoneLogged = 0, g_worldWaitLogged = 0;
+
+static const int KEPT_MAX = 16;
+static uintptr_t volatile g_keptRebuild[KEPT_MAX];
+
+static void FindRenderContextCheck()
+{
+    // mov rax,gs:[58h] / mov rbx,[rax] / mov eax,<flag> / cmp byte [rax+rbx],0 / jne +5 / call <setup> /
+    // mov eax,<slot> / movzx eax,byte [rax+rbx] / cmp al,0FFh / je ... / lea rbx,[rax*8] /
+    // mov rax,[rbp+<contexts>] / mov rdi,[rbx+rax]   (rbp: the manager, mov rbp,[rip+X] before it)
+    static const int16_t PATTERN[] = {
+        0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x18, 0xB8, -1, -1, -1, -1, 0x80, 0x3C, 0x18, 0x00,
+        0x75, 0x05, 0xE8, -1, -1, -1, -1, 0xB8, -1, -1, -1, -1, 0x0F, 0xB6, 0x04, 0x18, 0x3C, 0xFF, 0x74, -1,
+        0x48, 0x8D, 0x1C, 0xC5, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x85, -1, -1, -1, -1, 0x48, 0x8B, 0x3C, 0x03 };
+    const size_t n = sizeof(PATTERN) / sizeof(PATTERN[0]);
+    const IMAGE_NT_HEADERS* nt = (const IMAGE_NT_HEADERS*)(g_base + ((const IMAGE_DOS_HEADER*)g_base)->e_lfanew);
+    const IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
+    const uint8_t* found = NULL;
+    int matches = 0;
+
+    g_imageEnd = g_base + nt->OptionalHeader.SizeOfImage;
+
+    for (int i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sec)
+    {
+        if (!(sec->Characteristics & IMAGE_SCN_MEM_EXECUTE) || (sec->Characteristics & IMAGE_SCN_MEM_WRITE))
+            continue;
+
+        const uint8_t* p = (const uint8_t*)(g_base + sec->VirtualAddress);
+        size_t size = sec->Misc.VirtualSize;
+
+        __try
+        {
+            for (size_t o = 0; o + n <= size; ++o)
+            {
+                if (p[o] != 0x65)
+                    continue;
+
+                size_t k = 0;
+
+                while (k < n && (PATTERN[k] < 0 || p[o + k] == (uint8_t)PATTERN[k]))
+                    ++k;
+
+                if (k == n && ++matches == 1)
+                    found = p + o;
+            }
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+        }
+    }
+
+    if (matches != 1)
+    {
+        Log("rebuild: the game's render context check %s - rebuilds go as before", matches ? "found more than once" : "not found");
+        return;
+    }
+
+    g_contextFlag = *(const uint32_t*)(found + 13);
+    g_contextSlot = *(const uint32_t*)(found + 29);
+    g_contextArray = *(const uint32_t*)(found + 52);
+
+    for (const uint8_t* q = found - 7; q > found - 0x200; --q)
+        if (q[0] == 0x48 && q[1] == 0x8B && q[2] == 0x2D)
+        {
+            g_contextManager = (uintptr_t)(q + 7) + *(const int32_t*)(q + 3);
+            break;
+        }
+
+    if (!g_contextManager || g_contextFlag > 0x1000 || g_contextSlot > 0x1000 || g_contextArray > 0x10000)
+    {
+        Log("rebuild: the game's render context check is not as expected - rebuilds go as before");
+        return;
+    }
+
+    g_contextKnown = true;
+    Log("rebuild: the game's render context check at +0x%llX (thread storage +0x%X / +0x%X, manager +0x%llX, contexts +0x%X)",
+        (unsigned long long)((uintptr_t)found - g_base), g_contextFlag, g_contextSlot, (unsigned long long)(g_contextManager - g_base), g_contextArray);
+
+    // A thread without a slot is checked against the game's main thread a little further on:
+    // mov eax,[rdi+rbx] / cmp [rip+X],eax (X: the main thread's id).
+    for (const uint8_t* q = found; q < found + 0x200; ++q)
+        if (q[0] == 0x8B && q[1] == 0x04 && q[2] == 0x1F && q[3] == 0x39 && q[4] == 0x05)
+        {
+            g_mainThreadIdAt = (uintptr_t)(q + 9) + *(const int32_t*)(q + 5);
+            break;
+        }
+}
+
+// Whether a rebuild can run on this thread now (see above).
+static bool RenderContextReady(int* slotOut)
+{
+    *slotOut = -1;
+
+    if (!g_contextKnown)
+        return true;
+
+    __try
+    {
+        const uint8_t* storage = *(const uint8_t* const*)__readgsqword(0x58);
+
+        if (!storage || !storage[g_contextFlag])
+            return false;       // the game has not set this thread up yet
+
+        uint8_t slot = storage[g_contextSlot];
+        *slotOut = slot;
+
+        if (slot == 0xFF)
+            return true;        // no context: the game goes its own other way
+
+        uintptr_t manager = *(const uintptr_t*)g_contextManager;
+        uintptr_t contexts = manager ? *(const uintptr_t*)(manager + g_contextArray) : 0;
+        uintptr_t context = contexts ? *(const uintptr_t*)(contexts + (size_t)slot * 8) : 0;
+        uintptr_t vtable = context ? *(const uintptr_t*)context : 0;
+        return vtable >= g_base && vtable < g_imageEnd;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Whether the world is running (not a loading screen). Since the game update of
+// 2026-11-13 a rebuild while a world loads can stop the game for good: it waits
+// for a job of its own while the game's main thread waits for the update it runs
+// in (a player's loading screen never ended, 2026-11-13; before, it was a crash on
+// another thread, see above). Timers after a character appears can't tell: a load
+// takes 5 s on one PC and a minute on another. The game's clock can: in a loading
+// screen it stands at 0.00, then jumps to the world's hour and runs. The look is
+// applied, and rebuilds are done, only once the clock has been seen running since
+// the last time it stood at 0.00 or was not there.
+//
+// The clock: the climate manager's ([world pointer + 8] -> +0x50 -> +0xF70), its
+// +0x100 an object whose virtual +0x100 gives the hour (as Seasons of Pywel reads
+// it). Without a clock on this game build (never a valid hour in the first 90 s),
+// the look is applied as before, by the timers alone.
+//
+// The game stops its clock in places (story scenes with a fixed time of day, a
+// paused world): there the clock never "runs", and nothing of the look came - a
+// woman's beard stayed, Face Shapes did not show. So a clock that stands at a time
+// of day (not the loading screen's 0.00) for 60 s, with no new character since,
+// counts as a running world too; at 0.00, after 4 minutes. A loading screen holds
+// the world's hour for some seconds before the clock runs (12 s measured).
+// ---------------------------------------------------------------------------
+
+static const size_t WORLD_TO_ROOT = 0x08, ROOT_TO_HOLDER = 0x50, HOLDER_TO_CLIMATE = 0xF70, CLIMATE_CLOCK = 0x100, CLOCK_HOUR = 0x100;
+static const DWORD CLOCK_EVERY_MS = 250, CLOCK_RUNS_MS = 2000, CLOCK_NONE_MS = 90000;
+static const DWORD CLOCK_STANDS_MS = 60000, CLOCK_STANDS_AT_ZERO_MS = 240000;
+typedef float(__fastcall* HourFn)(uintptr_t);
+
+static volatile LONG g_worldRunning = 0, g_clockSampledAt = 0, g_clockEverValid = 0, g_clockNoneLogged = 0;
+static DWORD g_clockFirstTry = 0, g_clockMovedSince = 0;
+static volatile LONG g_clockStandsSince = 0;    // when the clock last changed, or the world last began anew
+static int g_clockMoves = 0;
+static float g_clockLast = -1.0f;
+
+static bool ReadGameHour(float* out)
+{
+    uintptr_t world = AddressOf(ADDR_WORLDPOINTER);
+
+    // The way to the clock is this game build's: on another one it may lead to something
+    // else (a function of another object called four times a second), so there is no
+    // clock then and the look goes by the timers alone.
+    if (!world || !g_imageEnd || !AddressesKnownBuild())
+        return false;
+
+    __try
+    {
+        uintptr_t root = *(const uintptr_t*)(world + WORLD_TO_ROOT);
+        uintptr_t holder = root ? *(const uintptr_t*)(root + ROOT_TO_HOLDER) : 0;
+        uintptr_t climate = holder ? *(const uintptr_t*)(holder + HOLDER_TO_CLIMATE) : 0;
+        uintptr_t clock = climate ? *(const uintptr_t*)(climate + CLIMATE_CLOCK) : 0;
+        uintptr_t vtable = clock ? *(const uintptr_t*)clock : 0;
+
+        if (vtable < g_base || vtable >= g_imageEnd)
+            return false;
+
+        uintptr_t fn = *(const uintptr_t*)(vtable + CLOCK_HOUR);
+
+        if (fn < g_base || fn >= g_imageEnd)
+            return false;
+
+        float hour = ((HourFn)fn)(clock);
+
+        if (!(hour >= 0.0f && hour <= 24.0f))
+            return false;
+
+        *out = hour;
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+
+// Milliseconds from an earlier tick to a later one; never the huge number an unsigned
+// difference gives when the "earlier" one was written by another thread a moment after.
+static LONG TicksSince(DWORD now, LONG earlier)
+{
+    LONG passed = (LONG)(now - (DWORD)earlier);
+    return passed > 0 ? passed : 0;
+}
+
+static bool WorldRunning(DWORD asked)
+{
+    LONG sampled = g_clockSampledAt;
+    DWORD now = asked;
+
+    // One thread at a time, a few times a second.
+    if ((!sampled || TicksSince(asked, sampled) >= (LONG)CLOCK_EVERY_MS) && InterlockedCompareExchange(&g_clockSampledAt, (LONG)(asked ? asked : 1), sampled) == sampled)
+    {
+        // The time as it is now: this thread may have waited for a lock since it asked.
+        now = GetTickCount();
+        float hour = 0;
+
+        if (!g_clockFirstTry)
+            g_clockFirstTry = now ? now : 1;
+
+        if (!ReadGameHour(&hour))
+        {
+            // No world (yet, or any more).
+            if (g_worldRunning)
+                Log("world: the game's clock is gone - the look waits for the next world");
+
+            InterlockedExchange(&g_worldRunning, 0);
+            InterlockedExchange(&g_clockStandsSince, (LONG)(now ? now : 1));
+            g_clockLast = -1.0f;
+            g_clockMoves = 0;
+        }
+        else
+        {
+            InterlockedExchange(&g_clockEverValid, 1);
+            bool first = g_clockLast < 0;
+            float passed = first ? 0 : hour - g_clockLast;
+
+            if (passed < 0)
+                passed += 24.0f;
+
+            // 0.00 right after 23.9x is midnight, not a loading screen.
+            bool midnight = !first && g_clockLast > 23.5f && hour < 0.5f;
+            bool changed = first || hour != g_clockLast;
+            g_clockLast = hour;
+
+            if (changed || !g_clockStandsSince)
+                InterlockedExchange(&g_clockStandsSince, (LONG)(now ? now : 1));
+
+            DWORD stood = (DWORD)TicksSince(now, g_clockStandsSince);
+
+            if (hour < 0.0005f && !midnight && changed)
+            {
+                // A loading screen's 0.00.
+                if (g_worldRunning)
+                    Log("world: the game's clock at 0.00 (a loading screen) - the look waits until it runs again");
+
+                InterlockedExchange(&g_worldRunning, 0);
+                g_clockMoves = 0;
+            }
+            else if (!g_worldRunning && !changed && stood >= (hour < 0.0005f ? CLOCK_STANDS_AT_ZERO_MS : CLOCK_STANDS_MS))
+            {
+                // Time is stopped here (a story scene, a paused world): the world is there all the same.
+                InterlockedExchange(&g_worldRunning, 1);
+                Log("world: the game's clock stands at %.2f for %lu s (time is stopped here) - looks are applied from here", hour, stood / 1000);
+            }
+            else if (!first && passed > 0.5f)
+            {
+                // A jump (the world's hour after a load, a sleep): counted from here.
+                g_clockMoves = 0;
+            }
+            else if (!first && passed > 0)
+            {
+                if (g_clockMoves++ == 0)
+                    g_clockMovedSince = now;
+
+                if (!g_worldRunning && g_clockMoves >= 2 && TicksSince(now, (LONG)g_clockMovedSince) >= (LONG)CLOCK_RUNS_MS)
+                {
+                    InterlockedExchange(&g_worldRunning, 1);
+                    Log("world: the game's clock runs (%.2f) - looks are applied from here", hour);
+                }
+            }
+        }
+    }
+
+    if (g_worldRunning)
+        return true;
+
+    // No clock on this game build: as before, by the timers alone.
+    if (!g_clockEverValid && g_clockFirstTry && TicksSince(GetTickCount(), (LONG)g_clockFirstTry) >= (LONG)CLOCK_NONE_MS)
+    {
+        if (InterlockedExchange(&g_clockNoneLogged, 1) == 0)
+            Log("world: the game's clock was not found - looks are applied by the timers alone");
+
+        return true;
+    }
+
+    return false;
+}
+
+static void KeepRebuild(uintptr_t controller)
+{
+    for (int i = 0; i < KEPT_MAX; ++i)
+        if (g_keptRebuild[i] == controller)
+            return;
+
+    for (int i = 0; i < KEPT_MAX; ++i)
+        if (!g_keptRebuild[i] && InterlockedCompareExchangePointer((PVOID volatile*)&g_keptRebuild[i], (PVOID)controller, NULL) == NULL)
+            return;
+
+    g_keptRebuild[0] = controller;      // full: the oldest place
+}
+
+static void DropKeptRebuild(uintptr_t controller)
+{
+    for (int i = 0; i < KEPT_MAX; ++i)
+        if (g_keptRebuild[i] == controller)
+            InterlockedCompareExchangePointer((PVOID volatile*)&g_keptRebuild[i], NULL, (PVOID)controller);
+}
+
+// ---------------------------------------------------------------------------
+// Rebuilds are done on the game's main thread. Since the game update of
+// 2026-11-13 a rebuild of a character whose skeleton has a variation (Face Shape,
+// Body Shape, the game's own head and body shapes) not built before starts a
+// "VariantSkeletonAsyncBuildTask" and waits for it. The game rebuilds only from
+// its barber, on its main thread, where the wait runs the main thread's work
+// itself. CC rebuilt in the character's update, a job the main thread waits for:
+// there the task never ran, and the game stopped for good (players' games froze a
+// moment after loading in with a Face Shape, 2026-11-13; the loading screen that
+// never ended was the same). So a rebuild is kept, and a message posted to the
+// game's main thread has it done there, between two frames. Without that thread
+// (not found in 20 s), rebuilds go as before.
+// ---------------------------------------------------------------------------
+
+static bool PostKeptRebuilds();         // false: the game's main thread is not known (yet)
+static bool WindowGivenUp();
+
 // Rebuild with the holder the game uses for this controller; without one yet
-// (the game has not rebuilt it), nothing is rebuilt.
+// (the game has not rebuilt it), nothing is rebuilt. Off the game's main
+// thread, or without the thread's render context, it is kept for later.
 static void RebuildController(uintptr_t controller)
 {
     uintptr_t holder = HolderOf(controller);
@@ -134,7 +532,76 @@ static void RebuildController(uintptr_t controller)
         return;
     }
 
+    int slot = -1;
+
+    if (!WorldRunning(GetTickCount()))
+    {
+        KeepRebuild(controller);
+
+        if (InterlockedIncrement(&g_worldWaitLogged) <= 5)
+            Log("rebuild: the world is not running yet - controller %016llX rebuilt later", (unsigned long long)controller);
+
+        return;
+    }
+
+    // The game's main thread does it, as it takes its messages (between two frames, never
+    // inside a character's update - on whichever thread that runs).
+    if (!WindowGivenUp())
+    {
+        KeepRebuild(controller);
+        PostKeptRebuilds();
+        return;
+    }
+
+    if (!RenderContextReady(&slot))
+    {
+        KeepRebuild(controller);
+
+        if (InterlockedIncrement(&g_contextWaitLogged) <= 5)
+            Log("rebuild: the game's render context for this thread (slot %d) is not ready - controller %016llX rebuilt later",
+                slot, (unsigned long long)controller);
+
+        return;
+    }
+
+    DropKeptRebuild(controller);
     g_originalRebuild(controller, holder);
+}
+
+// A kept rebuild: asked of the game's main thread again at each update of the
+// character (without the game's window: done here, once the thread's render
+// context is there).
+static void RetryKeptRebuild(uintptr_t controller)
+{
+    bool kept = false;
+
+    for (int i = 0; i < KEPT_MAX && !kept; ++i)
+        kept = g_keptRebuild[i] == controller;
+
+    if (!kept)
+        return;
+
+    if (!WindowGivenUp())
+    {
+        PostKeptRebuilds();
+        return;
+    }
+
+    int slot = -1;
+
+    if (!WorldRunning(GetTickCount()) || !RenderContextReady(&slot))
+        return;
+
+    uintptr_t holder = HolderOf(controller);
+    DropKeptRebuild(controller);
+
+    if (!holder)
+        return;
+
+    g_originalRebuild(controller, holder);
+
+    if (InterlockedIncrement(&g_contextDoneLogged) <= 5)
+        Log("rebuild: a kept rebuild done for controller %016llX (slot %d)", (unsigned long long)controller, slot);
 }
 static SlotFn g_originalSlot = NULL;
 
@@ -284,6 +751,26 @@ static uint32_t ReadMeshOptionCount(uintptr_t controller, int slot)
 
 static int CharacterOf(uintptr_t controller, uint32_t* count);
 
+// Whether the controller's customization file (+0x68: its path first) is one a
+// hero can be built with. NPCs sharing a hero's mesh list have their own:
+// cd_npc_south/..., cd_mon/..., cd_pc/cd_phm_yann_...
+static bool HasHeroCustomization(uintptr_t controller)
+{
+    static const char* const FILES[] = { "/cd_pc/cd_phm_macduff_customization.", "/cd_pc/cd_phw_damian_customization.", "/cd_pc/cd_phm_oongka_customization." };
+    uintptr_t file = 0, path = 0;
+    char text[100] = {};
+
+    if (!SafeRead(controller + 0x68, &file, sizeof(file)) || !file || !SafeRead(file, &path, sizeof(path)) || !path ||
+        !SafeRead(path, text, sizeof(text) - 1))
+        return false;
+
+    for (const char* name : FILES)
+        if (strstr(text, name))
+            return true;
+
+    return false;
+}
+
 // The player characters' controllers (and preview copies of them, such as the
 // barber's) are the ones with a real mesh list: 16 entries, body slot in use -
 // or, for Damiane and Oongka, whose body comes from their base character file
@@ -302,9 +789,14 @@ static bool IsPlayerLike(uintptr_t controller)
 
     // Before his first barber visit Oongka has no mesh list either (since the
     // 2026-10-30 update). Only he is told this way: thousands of NPCs without
-    // one share Kliff's and Damiane's lists.
+    // one share Kliff's and Damiane's lists. In a new game Kliff and Damiane have
+    // none either; they are told by their customization file (the Barber edition
+    // has no need: the barber gives them the list).
     if (SafeRead(controller + 0xA8, &count, sizeof(count)) && count == 0)
-        return CharacterOf(controller, &marker) == CHAR_OONGKA;
+    {
+        int ch = CharacterOf(controller, &marker);
+        return ch == CHAR_OONGKA || (!CC_BARBER && ch >= 0 && HasHeroCustomization(controller));
+    }
 
     if (!ReadArrayHeader(controller, 0xA0, &mesh, &count) || count != MESH_SLOT_COUNT)
         return false;
@@ -368,6 +860,7 @@ struct Tracked
     DWORD meshChangedAt;
     int recolorStep;        // next entry of RECOLOR_DELAYS_MS, or -1 when done
     bool valuesTried;       // CreateValues attempted
+    bool irisSizeChecked;   // the iris size from before the 2026-10-30 update was looked at
     bool noValuesNoted;     // "waiting for appearance values" logged
     DWORD valuesCreatedAt;  // nothing else is changed for a while after
     LONG updates;           // game updates seen (diagnostics)
@@ -378,6 +871,13 @@ struct Tracked
     bool beardNoted;
     bool shapePending;      // the first head waits for its face shape rebuild
     bool shapeDone;
+    uint8_t detailsBack;    // Face Details from before a head switch (it clears slot 5)
+    uint8_t detailsHead;    // the head they go back on
+    bool detailsKept;       // the head is away: detailsBack holds them
+    DWORD detailsUntil;     // the head is back: put back until then
+    DWORD detailsPutAt;
+    uintptr_t meshList;     // its mesh list and appearance table as first seen: a new
+    uintptr_t table;        // controller at a freed one's address has others
     uint8_t snap[0x300];    // research: the controller as last seen while it is built
     DWORD snapAt;
     bool snapped;
@@ -429,9 +929,38 @@ static const int MAX_TRACKED = 8;
 static const DWORD PREVIEW_OWNER_ACTIVE_MS = 500;
 static Tracked g_tracked[MAX_TRACKED];
 static SRWLOCK g_trackedLock = SRWLOCK_INIT;
+
+// A preview copy (barber, shop fitting) the game is building, or showing. A
+// head switched on a character in the world meanwhile froze the game (Damiane's
+// head from the load rebuilt as the barber opened, 2026-11-03): it waits.
+static const DWORD PREVIEW_BUILD_MS = 5000;
+static const DWORD PREVIEW_SHOWN_MS = 2000;
+
+static bool PreviewNear(DWORD now, DWORD sinceFirst, DWORD sinceLast)
+{
+    for (int i = 0; i < MAX_TRACKED; ++i)
+        if (g_tracked[i].controller && g_tracked[i].preview &&
+            (now - g_tracked[i].firstSeen < sinceFirst || now - g_tracked[i].lastSeen < sinceLast))
+            return true;
+
+    return false;
+}
 static bool g_warnedUnknown = false;
 static volatile bool g_unknownWithoutMarker = false;   // a character without the package's marker options was seen
 static volatile bool g_anyKnown = false;               // Kliff, Damiane or Oongka was recognised at least once
+
+// What tells one controller from another made later at its address: its mesh
+// list and appearance table (0 while the game has not made them).
+static void IdentityOf(uintptr_t controller, uintptr_t* meshList, uintptr_t* table)
+{
+    uint32_t count;
+    *meshList = *table = 0;
+
+    if (!ReadArrayHeader(controller, 0xA0, meshList, &count))
+        *meshList = 0;
+
+    SafeRead(controller + APPEARANCE_TABLE, table, sizeof(*table));
+}
 
 // Returns false if the controller belongs to no known character.
 static bool Track(uintptr_t controller, DWORD now)
@@ -499,8 +1028,21 @@ static bool Track(uintptr_t controller, DWORD now)
     g_tracked[slot].lastSeen = now;
     g_tracked[slot].recolorStep = -1;
     g_tracked[slot].preview = preview;
+    IdentityOf(controller, &g_tracked[slot].meshList, &g_tracked[slot].table);
     Log("%S found: controller %016llX%s", CHARACTER_NAMES[character], (unsigned long long)controller,
         preview ? " (preview copy)" : "");
+
+    // A character of the world appears: most often a world loading (from play
+    // too, where the clock ran until then). The clock has to be seen running
+    // again from here before their look is touched.
+    if (!preview)
+    {
+        if (InterlockedExchange(&g_worldRunning, 0))
+            g_clockMoves = 0;
+
+        DWORD at = GetTickCount();
+        InterlockedExchange(&g_clockStandsSince, (LONG)(at ? at : 1));
+    }
 
     // Research: the controller's two other arrays (+0x80, +0x90) - one may
     // hold the bone values (since the 2026-10-30 update the game's bone list,
@@ -527,6 +1069,7 @@ static bool Track(uintptr_t controller, DWORD now)
 
 static void Untrack(uintptr_t controller)
 {
+    DropKeptRebuild(controller);
     AcquireSRWLockExclusive(&g_trackedLock);
 
     for (int i = 0; i < MAX_TRACKED; ++i)
@@ -539,6 +1082,37 @@ static void Untrack(uintptr_t controller)
     }
 
     ReleaseSRWLockExclusive(&g_trackedLock);
+    ForgetHolder(controller);
+#if CC_BARBER
+    ForgetBarberAsk(controller);
+#endif
+}
+
+// Another controller made at a tracked one's address (the game frees them
+// and makes new ones, for a load, a rechallenge, the barber's copies): another
+// character, or a mesh list and an appearance table both other than the ones
+// first seen. Kept, it took the old one's character and its settling time.
+static bool AddressReused(uintptr_t controller, Tracked* t)
+{
+    uint32_t count = 0;
+    int character = CharacterOf(controller, &count);
+    uintptr_t meshList, table;
+    IdentityOf(controller, &meshList, &table);
+
+    if (character >= 0 && character != t->character)
+        return true;
+
+    if (t->meshList && meshList && t->meshList != meshList && t->table && table && t->table != table)
+        return true;
+
+    // Made only after the controller was first seen.
+    if (!t->meshList)
+        t->meshList = meshList;
+
+    if (!t->table)
+        t->table = table;
+
+    return false;
 }
 
 // A character's own controller: of the ones the game is still updating, the
@@ -758,9 +1332,315 @@ static const DWORD CHECK_INTERVAL_MS = 1000;
 static const DWORD SETTLE_MIN_MS = 5000;    // everyone, after appearing
 static const DWORD SETTLE_MS = 15000;       // characters without appearance values
 static const DWORD VALUES_SETTLE_MS = 1000;    // after creating a character's values
-static const DWORD PREVIEW_SETTLE_MS = 150; // preview copies (shop fitting, barber); 4 ms crashed the barber
+static const DWORD PREVIEW_SETTLE_MS = 300; // preview copies (shop fitting, barber); 4 ms crashed the barber,
+                                            // the game processes their build list by about 0.3 s
 static const LONG PREVIEW_SETTLE_UPDATES = 20;  // and as many game updates of the copy
+static const DWORD PREVIEW_AFTER_BUILD_MS = 400;    // and this long after the game's own Rebuild of it
 static volatile LONG g_applying = 0;
+
+// ---------------------------------------------------------------------------
+// The game's main thread (see RebuildController). A message posted to the
+// thread reaches a hook on its message queue (WH_GETMESSAGE) as the game takes
+// its messages, between two frames: there the kept rebuilds are done. A queue
+// hook, not the window's procedure: other plugins take over the window's
+// procedure too, and one that puts an older one back would drop ours for good.
+// The thread is the one the game itself calls its main thread (its id stands in
+// a global next to the render context check); on a build where that is not
+// found, the thread of the process's largest window.
+// ---------------------------------------------------------------------------
+
+static const DWORD THREAD_SEARCH_EVERY_MS = 1000, THREAD_GIVE_UP_MS = 20000, REBUILD_SEEN_MS = 1000, REBUILD_POST_AGAIN_MS = 500;
+static HHOOK g_mainHook = NULL;
+static UINT g_rebuildMessage = 0;
+static volatile LONG g_mainThread = 0;      // the thread the hook is on, 0 until found
+static volatile LONG g_rebuildPosted = 0, g_rebuildPostedAt = 0, g_windowGivenUp = 0, g_threadSearchedAt = 0, g_threadFirstSearch = 0;
+static volatile LONG g_mainRebuildLogged = 0, g_mainSkipLogged = 0;
+static volatile LONG g_rebuildFirstUnanswered = 0, g_hookRenewed = 0;     // the first message since the last one answered
+
+static HWND volatile g_postWindow = NULL;    // a window of the main thread: the message is posted to it
+
+struct WindowSearch
+{
+    HWND window;
+    long area;
+    DWORD thread;       // only this thread's windows, 0: any thread's
+};
+
+static BOOL CALLBACK FindGameWindowProc(HWND hwnd, LPARAM param)
+{
+    WindowSearch* best = (WindowSearch*)param;
+    DWORD pid = 0;
+    RECT r;
+    DWORD thread = GetWindowThreadProcessId(hwnd, &pid);
+
+    if (pid != GetCurrentProcessId() || (best->thread && thread != best->thread) || !IsWindowVisible(hwnd) || GetWindow(hwnd, GW_OWNER) ||
+        !GetClientRect(hwnd, &r))
+        return TRUE;
+
+    long area = (r.right - r.left) * (r.bottom - r.top);
+
+    if (!best->window || area > best->area)
+    {
+        best->window = hwnd;
+        best->area = area;
+    }
+
+    return TRUE;
+}
+
+static DWORD GameMainThreadId()
+{
+    DWORD id = 0;
+
+    if (g_mainThreadIdAt)
+        SafeRead(g_mainThreadIdAt, &id, sizeof(id));
+
+    return id;
+}
+
+// A tracked controller: 1 still one and updated a moment ago, 0 not updated lately (it
+// waits), -1 gone.
+static int ControllerAlive(uintptr_t controller, DWORD now)
+{
+    int state = -1;
+    uintptr_t vtable = 0;
+
+    AcquireSRWLockShared(&g_trackedLock);
+
+    for (int i = 0; i < MAX_TRACKED; ++i)
+        if (g_tracked[i].controller == controller)
+            state = TicksSince(now, (LONG)g_tracked[i].lastSeen) < (LONG)REBUILD_SEEN_MS ? 1 : 0;
+
+    ReleaseSRWLockShared(&g_trackedLock);
+
+    if (state >= 0 && (!SafeRead(controller, &vtable, sizeof(vtable)) || vtable != g_controllerVtable))
+        state = -1;
+
+    return state;
+}
+
+// On the game's main thread: the kept rebuilds.
+static void RunKeptRebuilds()
+{
+    InterlockedExchange(&g_rebuildPosted, 0);
+    DWORD now = GetTickCount();
+    InterlockedExchange(&g_rebuildFirstUnanswered, 0);
+    int slot = -1;
+
+    // Not now: asked again at the characters' next update.
+    if (!WorldRunning(now) || !RenderContextReady(&slot))
+    {
+        if (InterlockedIncrement(&g_mainSkipLogged) <= 3)
+            Log("rebuild: not now on the game's main thread (world %d, render context slot %d) - asked again", (int)WorldRunning(now), slot);
+
+        return;
+    }
+
+    if (InterlockedCompareExchange(&g_applying, 1, 0) != 0)
+        return;
+
+    for (int i = 0; i < KEPT_MAX; ++i)
+    {
+        uintptr_t controller = g_keptRebuild[i];
+
+        if (!controller)
+            continue;
+
+        int alive = ControllerAlive(controller, now);
+
+        // Not updated lately (the game paused it): asked again at its next update.
+        if (alive == 0)
+            continue;
+
+        DropKeptRebuild(controller);
+        uintptr_t holder = alive > 0 ? HolderOf(controller) : 0;
+
+        if (!holder)
+        {
+            Log("rebuild: controller %016llX is gone (or has no holder) - not rebuilt", (unsigned long long)controller);
+            continue;
+        }
+
+        g_originalRebuild(controller, holder);
+
+        if (InterlockedIncrement(&g_mainRebuildLogged) <= 10)
+            Log("rebuild: controller %016llX rebuilt on the game's main thread", (unsigned long long)controller);
+    }
+
+    InterlockedExchange(&g_applying, 0);
+}
+
+// The main thread's messages as it takes them off its queue.
+static LRESULT CALLBACK MainThreadMessage(int code, WPARAM wParam, LPARAM lParam)
+{
+    if (code == HC_ACTION && (wParam & PM_REMOVE) && lParam)
+    {
+        const MSG* msg = (const MSG*)lParam;
+
+        if (g_rebuildMessage && msg->message == g_rebuildMessage)
+            RunKeptRebuilds();
+    }
+
+    return CallNextHookEx(NULL, code, wParam, lParam);
+}
+
+// The game's main thread, looked for once a second until its queue is hooked (20 s at
+// most). Called from the plugin's own thread only: Windows takes a hook away when the
+// thread that put it on ends, and the game's job threads may.
+static void FindMainThread()
+{
+    DWORD now = GetTickCount();
+
+    if (g_mainThread || g_windowGivenUp || (g_threadSearchedAt && TicksSince(now, g_threadSearchedAt) < (LONG)THREAD_SEARCH_EVERY_MS))
+        return;
+
+    g_threadSearchedAt = (LONG)(now ? now : 1);
+
+    // Given up only when a rebuild has waited 20 s for it: as the game starts, its main
+    // thread is not named yet and its window not shown.
+    bool waiting = false;
+
+    for (int i = 0; i < KEPT_MAX && !waiting; ++i)
+        waiting = g_keptRebuild[i] != 0;
+
+    if (waiting && !g_threadFirstSearch)
+        g_threadFirstSearch = (LONG)(now ? now : 1);
+
+    if (!g_rebuildMessage)
+        g_rebuildMessage = RegisterWindowMessageW(L"CharacterCreatorEnhanced.Rebuild");
+
+    // The thread the game names its main one; if that cannot be hooked (or is not known on
+    // this build), the thread of the game's window.
+    WindowSearch best = {};
+    EnumWindows(FindGameWindowProc, (LPARAM)&best);
+    DWORD candidates[2] = { GameMainThreadId(), best.window ? GetWindowThreadProcessId(best.window, NULL) : 0 };
+
+    for (int i = 0; i < 2 && !g_mainThread && g_rebuildMessage; ++i)
+    {
+        DWORD thread = candidates[i];
+
+        if (!thread || thread == GetCurrentThreadId() || (i == 1 && thread == candidates[0]))
+            continue;
+
+        // A hook in this process, on that one thread: no module is given.
+        g_mainHook = SetWindowsHookExW(WH_GETMESSAGE, MainThreadMessage, NULL, thread);
+
+        if (g_mainHook)
+        {
+            WindowSearch own = {};
+            own.thread = thread;
+            EnumWindows(FindGameWindowProc, (LPARAM)&own);
+            g_postWindow = own.window;
+            InterlockedExchange(&g_mainThread, (LONG)thread);
+            Log("rebuild: rebuilds are done on the game's main thread %lu (%s)", thread,
+                i == 0 ? "the thread the game names" : "the thread of the game's window");
+        }
+        else if (InterlockedIncrement(&g_mainSkipLogged) <= 3)
+        {
+            Log("rebuild: thread %lu could not be hooked (error %lu)", thread, GetLastError());
+        }
+    }
+
+    if (!g_mainThread && g_threadFirstSearch && TicksSince(now, g_threadFirstSearch) >= (LONG)THREAD_GIVE_UP_MS)
+    {
+        InterlockedExchange(&g_windowGivenUp, 1);
+        Log("rebuild: the game's main thread was not found - rebuilds go on the game's update threads as before");
+    }
+}
+
+// From the plugin's own thread, a few times a second: the hook is put on once the game
+// has its main thread, and put on again if kept rebuilds stay unanswered for 5 s while
+// the world runs (the hook was lost).
+void GameMainThreadPoll()
+{
+    static const DWORD UNANSWERED_MS = 5000;
+    static const LONG RENEW_MAX = 5;
+
+    if (!g_originalRebuild)
+        return;
+
+    if (!g_mainThread)
+    {
+        FindMainThread();
+        return;
+    }
+
+    DWORD now = GetTickCount();
+    LONG first = g_rebuildFirstUnanswered;
+
+    // While a world loads the main thread may take no messages for long: counted in play only.
+    if (!g_worldRunning)
+    {
+        if (first)
+            InterlockedExchange(&g_rebuildFirstUnanswered, (LONG)(now ? now : 1));
+
+        return;
+    }
+
+    if (!first || TicksSince(now, first) < (LONG)UNANSWERED_MS || g_hookRenewed >= RENEW_MAX)
+        return;
+
+    InterlockedIncrement(&g_hookRenewed);
+    InterlockedExchange(&g_rebuildFirstUnanswered, (LONG)(now ? now : 1));
+    Log("rebuild: the game's main thread has not answered for %lu s - hooking it again", UNANSWERED_MS / 1000);
+
+    if (g_mainHook)
+        UnhookWindowsHookEx(g_mainHook);
+
+    g_mainHook = SetWindowsHookExW(WH_GETMESSAGE, MainThreadMessage, NULL, (DWORD)g_mainThread);
+
+    if (!g_mainHook)
+    {
+        // That thread is gone, or cannot be hooked any more: looked for anew.
+        Log("rebuild: thread %ld could not be hooked again (error %lu) - looking for the game's main thread anew", g_mainThread, GetLastError());
+        InterlockedExchange(&g_mainThread, 0);
+        g_threadFirstSearch = 0;
+        g_threadSearchedAt = 0;
+        g_postWindow = NULL;
+    }
+}
+
+static bool PostKeptRebuilds()
+{
+    // The hook is put on by the plugin's own thread (GameMainThreadPoll).
+    if (!g_mainThread)
+        return false;
+
+    // One message at a time; a thread message can get lost (a window being dragged, a
+    // message box): asked again after half a second.
+    DWORD now = GetTickCount();
+    LONG posted = g_rebuildPosted;
+
+    if (posted && TicksSince(now, g_rebuildPostedAt) < (LONG)REBUILD_POST_AGAIN_MS)
+        return true;
+
+    InterlockedCompareExchange(&g_rebuildFirstUnanswered, (LONG)(now ? now : 1), 0);
+
+    InterlockedExchange(&g_rebuildPostedAt, (LONG)now);
+    InterlockedExchange(&g_rebuildPosted, 1);
+
+    // To the game's window (the game may take only its window's messages off the queue);
+    // without one, to the thread itself. The hook sees either.
+    HWND window = g_postWindow;
+
+    if (!window || !IsWindow(window))
+    {
+        WindowSearch own = {};
+        own.thread = (DWORD)g_mainThread;
+        EnumWindows(FindGameWindowProc, (LPARAM)&own);
+        g_postWindow = window = own.window;
+    }
+
+    if (!(window ? PostMessageW(window, g_rebuildMessage, 0, 0) : PostThreadMessageW((DWORD)g_mainThread, g_rebuildMessage, 0, 0)))
+        InterlockedExchange(&g_rebuildPosted, 0);
+
+    return true;
+}
+
+static bool WindowGivenUp()
+{
+    return g_windowGivenUp != 0;
+}
 
 // A new mesh (hair, body, head...) loads a moment after the swap and comes
 // up with default colours. Chosen values are pushed again at these delays.
@@ -879,14 +1759,79 @@ void GameBarberSwapHead(uintptr_t controller, int option)
     BarberWake(controller);
 }
 
-bool GameBarberShapesUnset(const Appearance& look)
+static SRWLOCK g_barberLookLock = SRWLOCK_INIT;
+
+// Asked for, per controller, until the game's thread puts it on: a few at
+// once (the barber's copy and the character), so one does not drop another.
+struct BarberAsk
 {
-    int low = 0;
+    uintptr_t controller;
+    Appearance look;
+    AppearanceMask mask;
+};
 
-    for (int i = 0; i < BARBER_FACE_ROWS + BARBER_BODY_ROWS; ++i)
-        low += look.decoration[BARBER_SHAPE_ROW + i] <= 1;
+static const int BARBER_ASKS = 4;
+static BarberAsk g_barberAsks[BARBER_ASKS];
+static int g_barberAskNext = 0;
 
-    return low >= 30;
+void GameBarberApplyLook(uintptr_t controller, const Appearance& look, const AppearanceMask& mask)
+{
+    AcquireSRWLockExclusive(&g_barberLookLock);
+
+    // A second request for the same controller adds to the first.
+    BarberAsk* ask = NULL;
+
+    for (BarberAsk& a : g_barberAsks)
+        if (a.controller == controller)
+            ask = &a;
+
+    for (int i = 0; !ask && i < BARBER_ASKS; ++i)
+        if (!g_barberAsks[i].controller)
+            ask = &g_barberAsks[i];
+
+    if (!ask)
+    {
+        ask = &g_barberAsks[g_barberAskNext];
+        g_barberAskNext = (g_barberAskNext + 1) % BARBER_ASKS;
+        Log("barber tabs: a look asked for controller %016llX dropped (more than %d waiting)", (unsigned long long)ask->controller, BARBER_ASKS);
+    }
+
+    if (ask->controller != controller)
+    {
+        ask->look = {};
+        ask->mask = {};
+    }
+
+    ask->controller = controller;
+
+    for (int i = 0; i < DECORATION_COUNT; ++i)
+        if (mask.decoration[i])
+        {
+            ask->look.decoration[i] = look.decoration[i];
+            ask->mask.decoration[i] = true;
+        }
+
+    for (int i = 0; i < MESH_SLOT_COUNT; ++i)
+        if (mask.mesh[i])
+        {
+            ask->look.mesh[i] = look.mesh[i];
+            ask->mask.mesh[i] = true;
+        }
+
+    ReleaseSRWLockExclusive(&g_barberLookLock);
+    BarberWake(controller);
+}
+
+// A controller gone: what was asked for it is not put on another made at its address.
+static void ForgetBarberAsk(uintptr_t controller)
+{
+    AcquireSRWLockExclusive(&g_barberLookLock);
+
+    for (BarberAsk& a : g_barberAsks)
+        if (a.controller == controller)
+            a.controller = 0;
+
+    ReleaseSRWLockExclusive(&g_barberLookLock);
 }
 
 // A look the game asked for by the plugin is done once it is on: the barber
@@ -967,6 +1912,73 @@ bool GameBarberLook(int ch, Appearance* out, uintptr_t* controller, bool* previe
 }
 #endif
 
+bool GameBarberShapesUnset(const Appearance& look)
+{
+    int low = 0;
+
+    for (int i = 0; i < BARBER_FACE_ROWS + BARBER_BODY_ROWS; ++i)
+        low += look.decoration[BARBER_SHAPE_ROW + i] <= 1;
+
+    return low >= 30;
+}
+
+static const int IRIS_SIZE_ROW = 101;
+static const uint8_t IRIS_SIZE_BEFORE_UPDATE = 100, IRIS_SIZE_DEFAULT = 50;
+
+// Switching the head clears Face Details (slot 5): players lost theirs at
+// every load (the face shape's head switch) and eye colour change. What it held
+// before the head went away goes back for a moment once the head is back.
+static const DWORD DETAILS_BACK_MS = 6000, DETAILS_AGAIN_MS = 500;
+
+static void QueueSlot(uintptr_t controller, int slot, uint8_t from, uint8_t to);
+
+static void KeepDetailsAway(Tracked* t, const Appearance& current)
+{
+    t->detailsKept = current.mesh[MESH_WHISKERS] != MESH_NONE;
+    t->detailsBack = current.mesh[MESH_WHISKERS];
+    t->detailsHead = current.mesh[MESH_HEAD];
+    t->detailsUntil = 0;
+}
+
+static void DetailsHeadBack(Tracked* t, DWORD now)
+{
+    if (t->detailsKept)
+    {
+        t->detailsKept = false;
+        t->detailsUntil = now + DETAILS_BACK_MS;
+        t->detailsPutAt = 0;
+    }
+}
+
+static void PutDetailsBack(uintptr_t controller, Tracked* t, const Appearance& current, DWORD now)
+{
+    if (!t->detailsUntil)
+        return;
+
+    if ((int)(now - t->detailsUntil) >= 0)
+    {
+        t->detailsUntil = 0;
+        return;
+    }
+
+    if (current.mesh[MESH_HEAD] != t->detailsHead || current.mesh[MESH_WHISKERS] == t->detailsBack ||
+        (t->detailsPutAt && now - t->detailsPutAt < DETAILS_AGAIN_MS))
+        return;
+
+    uintptr_t mesh;
+    uint32_t count;
+
+    if (!ReadArrayHeader(controller, 0xA0, &mesh, &count) || (uint32_t)MESH_WHISKERS >= count)
+        return;
+
+    uint8_t change[3] = { (uint8_t)MESH_WHISKERS, current.mesh[MESH_WHISKERS], t->detailsBack };
+    g_queueMeshChange(controller + 0xF8, change);
+    *(uint8_t*)(mesh + MESH_WHISKERS) = t->detailsBack;
+    RebuildController(controller);
+    t->detailsPutAt = now;
+    Log("%S: face details %d back after the head switch (%s)", CHARACTER_NAMES[t->character], t->detailsBack, t->preview ? "preview" : "character");
+}
+
 static void ApplyDesired(uintptr_t controller, Tracked* t, DWORD now)
 {
     int ch = t->character;
@@ -991,24 +2003,121 @@ static void ApplyDesired(uintptr_t controller, Tracked* t, DWORD now)
         t->recolorStep = 0;
     }
 
-    if (InterlockedCompareExchangePointer(&g_barberSwapFor, NULL, (PVOID)controller) == (PVOID)controller)
+    // Values and parts asked for on this copy (presets.h): the values as the
+    // barber's sliders set them, the parts as its lists do, then one rebuild.
+    Appearance asked;
+    AppearanceMask askedMask;
+    bool hasAsk = false;
+    AcquireSRWLockExclusive(&g_barberLookLock);
+
+    for (BarberAsk& a : g_barberAsks)
+        if (a.controller == controller)
+        {
+            asked = a.look;
+            askedMask = a.mask;
+            a.controller = 0;
+            hasAsk = true;
+        }
+
+    ReleaseSRWLockExclusive(&g_barberLookLock);
+
+    if (hasAsk)
     {
-        uint8_t option = (uint8_t)g_barberSwapOption;
-        uint8_t change[3] = { (uint8_t)MESH_HEAD, current.mesh[MESH_HEAD], option };
-        Log("barber tabs: %S's head swapped %d -> %d for the eyes", CHARACTER_NAMES[ch], current.mesh[MESH_HEAD], option);
-        g_queueMeshChange(controller + 0xF8, change);
+        int rows = 0, parts = 0;
+
+        for (int i = 0; i < DECORATION_COUNT; ++i)
+            if (askedMask.decoration[i] && current.decoration[i] != asked.decoration[i])
+            {
+                SetDecorationValue(controller, (uint32_t)i, asked.decoration[i]);
+                current.decoration[i] = asked.decoration[i];
+                ++rows;
+            }
 
         uintptr_t mesh;
         uint32_t count;
+        bool meshes = ReadArrayHeader(controller, 0xA0, &mesh, &count);
 
-        if (ReadArrayHeader(controller, 0xA0, &mesh, &count) && (uint32_t)MESH_HEAD < count)
-            *(uint8_t*)(mesh + MESH_HEAD) = option;
+        for (int i = 0; meshes && i < MESH_SLOT_COUNT && (uint32_t)i < count; ++i)
+            if (askedMask.mesh[i] && current.mesh[i] != asked.mesh[i])
+            {
+                // As below for the chosen look: an option the list has, and
+                // not Damiane's or Oongka's body taken over while loading. No
+                // head, body or beard emptied: the game shows option 0 of a
+                // list for an empty slot (a beard), or the one from the
+                // character's file (another head than the copy's).
+                if (asked.mesh[i] != MESH_NONE && asked.mesh[i] >= ReadMeshOptionCount(controller, i))
+                    continue;
 
+                if (asked.mesh[i] == MESH_NONE && (i == MESH_HEAD || i == MESH_BEARD))
+                    continue;
+
+                if (i == MESH_BODY && (asked.mesh[i] == MESH_NONE ||
+                                       (current.mesh[i] == MESH_NONE && ch != CHAR_KLIFF && !preview && now - t->firstSeen < AUTO_VALUES_MS)))
+                    continue;
+
+                uint8_t change[3] = { (uint8_t)i, current.mesh[i], asked.mesh[i] };
+                g_queueMeshChange(controller + 0xF8, change);
+                *(uint8_t*)(mesh + i) = asked.mesh[i];
+                current.mesh[i] = asked.mesh[i];
+                ++parts;
+            }
+
+        if (parts)
+            RebuildController(controller);
+
+        if (rows || parts)
+        {
+            t->meshChangedAt = now;
+            t->recolorStep = 0;
+            Log("barber tabs: %S's copy given %d value(s) and %d part(s)", CHARACTER_NAMES[ch], rows, parts);
+        }
+    }
+
+    if (InterlockedCompareExchangePointer(&g_barberSwapFor, NULL, (PVOID)controller) == (PVOID)controller)
+    {
+        uint8_t option = (uint8_t)g_barberSwapOption;
+        Log("barber tabs: %S's head swapped %d -> %d for the eyes", CHARACTER_NAMES[ch], current.mesh[MESH_HEAD], option);
+
+        // The head first, then Face Details (to the head's own and back, as for
+        // the character in StartHeadReload): the game sets slot 5 against the
+        // head it has, and drops it when the head changes.
+        bool back = t->detailsKept && option == t->detailsHead;
+
+        if (!back)
+            KeepDetailsAway(t, current);
+
+        QueueSlot(controller, MESH_HEAD, current.mesh[MESH_HEAD], option);
         current.mesh[MESH_HEAD] = option;
+
+        if (back)
+        {
+            int plain = MenuHeadDetails(ch, t->detailsHead);
+
+            if (plain >= 0 && plain != t->detailsBack && current.mesh[MESH_WHISKERS] == (uint8_t)plain)
+            {
+                QueueSlot(controller, MESH_WHISKERS, (uint8_t)plain, t->detailsBack);
+                current.mesh[MESH_WHISKERS] = t->detailsBack;
+            }
+
+            DetailsHeadBack(t, now);
+        }
+        else
+        {
+            int plain = t->detailsKept ? MenuHeadDetails(ch, t->detailsHead) : -1;
+
+            if (plain >= 0 && plain != t->detailsBack && (uint32_t)plain < ReadMeshOptionCount(controller, MESH_WHISKERS))
+            {
+                QueueSlot(controller, MESH_WHISKERS, current.mesh[MESH_WHISKERS], (uint8_t)plain);
+                current.mesh[MESH_WHISKERS] = (uint8_t)plain;
+            }
+        }
+
         RebuildController(controller);
         t->meshChangedAt = now;
         t->recolorStep = 0;
     }
+
+    PutDetailsBack(controller, t, current, now);
 
     // Slider rows from a save before them start in the middle, on every copy.
     if (HasDecorations(controller) && GameBarberShapesUnset(current))
@@ -1023,13 +2132,34 @@ static void ApplyDesired(uintptr_t controller, Tracked* t, DWORD now)
         Log("barber tabs: %S's shape sliders set to the middle (%s)", CHARACTER_NAMES[ch], preview ? "preview" : "character");
     }
 
+    // The later Body Shape rows: all three at 0 is a save from before them.
+    if (HasDecorations(controller))
+    {
+        int low = 0;
+
+        for (int i = 0; i < BARBER_BODY_MORE_ROWS; ++i)
+            low += current.decoration[BARBER_BODY_MORE_ROW + i] == 0;
+
+        for (int i = 0; low == BARBER_BODY_MORE_ROWS && i < BARBER_BODY_MORE_ROWS; ++i)
+        {
+            SetDecorationValue(controller, (uint32_t)(BARBER_BODY_MORE_ROW + i), 50);
+            current.decoration[BARBER_BODY_MORE_ROW + i] = 50;
+        }
+    }
+
     if (HasDecorations(controller) && current.decoration[BARBER_HEIGHT_ROW] == 0)
     {
         // A save from before the row: the height stays what was last chosen.
-        int height = IdentityHeight(ch);
-        uint8_t row = (uint8_t)(50 + (height * 5 + (height > 0 ? 1 : height < 0 ? -1 : 0)) / 2);
+        uint8_t row = BarberSizeRow(IdentityHeight(ch));
         SetDecorationValue(controller, BARBER_HEIGHT_ROW, row);
         current.decoration[BARBER_HEIGHT_ROW] = row;
+    }
+
+    if (HasDecorations(controller) && current.decoration[BARBER_HEAD_SIZE_ROW] == 0)
+    {
+        uint8_t row = BarberSizeRow(IdentityHeadSize(ch));
+        SetDecorationValue(controller, BARBER_HEAD_SIZE_ROW, row);
+        current.decoration[BARBER_HEAD_SIZE_ROW] = row;
     }
 
     // The barber's copy shows the barber's choices alone, except that it starts
@@ -1083,13 +2213,18 @@ static void ApplyDesired(uintptr_t controller, Tracked* t, DWORD now)
     if (PartDisabled("faceshape"))
         t->shapeDone = true;
 
+    // An empty head slot: the head comes from the character's own file, with
+    // no face shape to bring (see StartHeadReload).
+    if (!preview && !otherHead && current.mesh[MESH_HEAD] == MESH_NONE)
+        t->shapeDone = true;
+
     // Not while the game is still loading and the look is being applied: a
     // head swap right after the other mesh changes froze the loading screen.
     if (!preview && !otherHead && !t->shapeDone)
         t->shapePending = true;
 
     if (t->shapePending && t->recolorStep < 0 && now - t->meshChangedAt >= SHAPE_AFTER_MS &&
-        now - t->firstSeen >= SHAPE_SETTLE_MS && !GameHeadRebuilding(ch))
+        now - t->firstSeen >= SHAPE_SETTLE_MS && !GameHeadRebuilding(ch) && !PreviewNear(now, PREVIEW_BUILD_MS, PREVIEW_SHOWN_MS))
     {
         t->shapePending = false;
         t->shapeDone = true;
@@ -1132,6 +2267,29 @@ static void ApplyDesired(uintptr_t controller, Tracked* t, DWORD now)
 
     int decorationChanges = 0, meshChanges = 0;
     bool decorations = HasDecorations(controller);
+
+    // The 2026-10-30 update made this row the iris's real size, its default 50.
+    // The old 100 (the characters' files had it, and so did the plugin's start
+    // values, which Reset All and created values write) gives black eyes. Looked
+    // at once per controller, in a profile and in a save.
+    if (decorations && !t->irisSizeChecked)
+    {
+        t->irisSizeChecked = true;
+
+        if (mask.decoration[IRIS_SIZE_ROW] && desired.decoration[IRIS_SIZE_ROW] == IRIS_SIZE_BEFORE_UPDATE)
+        {
+            GameSetDecoration(ch, IRIS_SIZE_ROW, IRIS_SIZE_DEFAULT);
+            desired.decoration[IRIS_SIZE_ROW] = IRIS_SIZE_DEFAULT;
+            Log("%S: iris size %d in the profile (black eyes) - set to %d", CHARACTER_NAMES[ch], IRIS_SIZE_BEFORE_UPDATE, IRIS_SIZE_DEFAULT);
+        }
+        else if (!mask.decoration[IRIS_SIZE_ROW] && current.decoration[IRIS_SIZE_ROW] == IRIS_SIZE_BEFORE_UPDATE)
+        {
+            SetDecorationValue(controller, IRIS_SIZE_ROW, IRIS_SIZE_DEFAULT);
+            current.decoration[IRIS_SIZE_ROW] = IRIS_SIZE_DEFAULT;
+            ++decorationChanges;
+            Log("%S: iris size %d in the save (black eyes) - set to %d", CHARACTER_NAMES[ch], IRIS_SIZE_BEFORE_UPDATE, IRIS_SIZE_DEFAULT);
+        }
+    }
 
     for (int i = 0; decorations && i < DECORATION_COUNT; ++i)
     {
@@ -1294,13 +2452,18 @@ static const int SKIN_COLOR = 22;
 static const DWORD SKIN_NUDGE_AFTER_MS = 1200;
 static const DWORD SKIN_RESTORE_AFTER_MS = 100;
 static const int RETRY_AWAY_MS = 2500;
+// A step not taken this long (its character gone, a load meanwhile): the
+// rebuild is given up, or every other character's would wait for it.
+static const DWORD HEAD_STUCK_MS = 10000;
 
 static volatile LONG g_headRequested[CHARACTER_COUNT] = {};
 static volatile LONG g_headAwayMs[CHARACTER_COUNT] = { HEAD_AWAY_MS, HEAD_AWAY_MS, HEAD_AWAY_MS };
 static volatile LONG g_headAwayOption[CHARACTER_COUNT] = { -1, -1, -1 };   // -1 = a neighbouring head
 static HeadPhase g_headPhase = HEAD_IDLE;
 static int g_headCharacter = -1;
+static uintptr_t g_headController = 0;  // the controller the rebuild was started on
 static uint8_t g_headReturn = 0, g_headAway = 0, g_skin = 0;
+static uint8_t g_detailsReturn = MESH_NONE, g_detailsAway = MESH_NONE;
 static DWORD g_headAt = 0;
 static LONG g_eyeReadsAtBack = 0;
 static volatile LONG g_headRetried[CHARACTER_COUNT] = {};
@@ -1328,22 +2491,27 @@ bool GameHeadRebuilding(int ch)
     return ValidCharacter(ch) && (g_headRequested[ch] || (g_headPhase != HEAD_IDLE && g_headCharacter == ch));
 }
 
-static void SwitchHead(uintptr_t controller, uint8_t from, uint8_t to)
+// A slot's change queued, as the game's lists do (shown at the next rebuild).
+static void QueueSlot(uintptr_t controller, int slot, uint8_t from, uint8_t to)
 {
-    uint8_t change[3] = { (uint8_t)MESH_HEAD, from, to };
+    uint8_t change[3] = { (uint8_t)slot, from, to };
     g_queueMeshChange(controller + 0xF8, change);
 
     uintptr_t mesh;
     uint32_t count;
 
-    if (ReadArrayHeader(controller, 0xA0, &mesh, &count) && (uint32_t)MESH_HEAD < count)
-        *(uint8_t*)(mesh + MESH_HEAD) = to;
+    if (ReadArrayHeader(controller, 0xA0, &mesh, &count) && (uint32_t)slot < count)
+        *(uint8_t*)(mesh + slot) = to;
+}
 
+static void SwitchHead(uintptr_t controller, uint8_t from, uint8_t to)
+{
+    QueueSlot(controller, MESH_HEAD, from, to);
     RebuildController(controller);
 }
 
 // Starts the rebuild. Returns false if the head cannot be switched.
-static bool StartHeadReload(uintptr_t controller, int ch, DWORD now)
+static bool StartHeadReload(uintptr_t controller, Tracked* t, int ch, DWORD now)
 {
     Appearance current;
 
@@ -1353,9 +2521,15 @@ static bool StartHeadReload(uintptr_t controller, int ch, DWORD now)
     uint8_t head = current.mesh[MESH_HEAD];
     uint32_t options = ReadMeshOptionCount(controller, MESH_HEAD);
 
-    // An empty slot shows option 0.
+    // An empty slot: the head is the one the character's own file gives (as
+    // Damiane's and Oongka's body), none of the list's, with no face shape or
+    // eye copy of its own. Switched in from the list, Damiane's game hung in
+    // the rebuild (a player, 2026-11-03), and Oongka kept the list's first head.
     if (head == MESH_NONE)
-        head = 0;
+    {
+        Log("head rebuild (%S): no head in the slot (the one from their file) - not switched", CHARACTER_NAMES[ch]);
+        return false;
+    }
 
     if (options < 2)
         return false;
@@ -1368,14 +2542,31 @@ static bool StartHeadReload(uintptr_t controller, int ch, DWORD now)
     if (away < 0 || away == head || (uint32_t)away >= options)
         away = head + 1 < (int)options ? head + 1 : head - 1;
 
-    SwitchHead(controller, head, (uint8_t)away);
+    // Face Details (slot 5, another head mixed into this one) show their shape,
+    // as the head does, only once slot 5 is changed in play: loaded from a save
+    // they were there but not seen. With the head, slot 5 goes to the head's
+    // own details and back.
+    uint8_t details = current.mesh[MESH_WHISKERS];
+    int plain = details != MESH_NONE ? MenuHeadDetails(ch, head) : -1;
+    bool detailsAway = plain >= 0 && plain != details && (uint32_t)plain < ReadMeshOptionCount(controller, MESH_WHISKERS);
+    g_detailsReturn = details;
+    g_detailsAway = detailsAway ? (uint8_t)plain : MESH_NONE;
+
+    KeepDetailsAway(t, current);
+    QueueSlot(controller, MESH_HEAD, head, (uint8_t)away);
+
+    if (detailsAway)
+        QueueSlot(controller, MESH_WHISKERS, details, g_detailsAway);
+
+    RebuildController(controller);
     g_headCharacter = ch;
+    g_headController = controller;
     g_headReturn = head;
     g_headAway = (uint8_t)away;
     g_skin = current.decoration[SKIN_COLOR];
     g_headAt = now;
     g_headPhase = HEAD_AWAY;
-    Log("head rebuild (%S): head %d -> %d", CHARACTER_NAMES[ch], head, (int)away);
+    Log("head rebuild (%S): head %d -> %d%s", CHARACTER_NAMES[ch], head, (int)away, detailsAway ? " (face details with it)" : "");
     return true;
 }
 
@@ -1387,6 +2578,7 @@ static void RetryIfEyesKept(int ch)
 
     Log("head rebuild (%S): the eyes were not read again - once more, away for longer", CHARACTER_NAMES[ch]);
     InterlockedExchange(&g_headAwayMs[ch], RETRY_AWAY_MS);
+    InterlockedExchange(&g_headAwayOption[ch], -1);     // chosen again: a spare may hold another head now
     InterlockedExchange(&g_headRequested[ch], 1);
 }
 
@@ -1396,16 +2588,31 @@ static bool StepHeadReload(uintptr_t controller, Tracked* t, DWORD now)
 {
     int ch = t->character;
 
+    if (g_headPhase != HEAD_IDLE && now - g_headAt > HEAD_STUCK_MS)
+    {
+        Log("head rebuild (%S): no step for %lu s (the character gone meanwhile?) - given up", CHARACTER_NAMES[g_headCharacter],
+            (unsigned long)(HEAD_STUCK_MS / 1000));
+        g_headPhase = HEAD_IDLE;
+        g_headCharacter = -1;
+        g_headController = 0;
+    }
+
     if (g_headPhase == HEAD_IDLE)
     {
+        // A character in the world waits while a preview copy is being built.
+        if (!t->preview && g_headRequested[ch] && PreviewNear(now, PREVIEW_BUILD_MS, 0))
+            return false;
+
         if (!InterlockedExchange(&g_headRequested[ch], 0))
             return false;
 
-        return StartHeadReload(controller, ch, now);
+        return StartHeadReload(controller, t, ch, now);
     }
 
-    if (ch != g_headCharacter)
-        return false;   // another character's rebuild is running; this one waits
+    // Another character's rebuild is running, or this character's on another
+    // controller (one from before a load): this one waits.
+    if (ch != g_headCharacter || controller != g_headController)
+        return false;
 
     switch (g_headPhase)
     {
@@ -1414,7 +2621,16 @@ static bool StepHeadReload(uintptr_t controller, Tracked* t, DWORD now)
             return true;
 
         g_eyeReadsAtBack = EyesReadCount(ch);
-        SwitchHead(controller, g_headAway, g_headReturn);
+
+        // The head first, then Face Details: the game sets slot 5 against the
+        // head it has, and drops it when the head changes.
+        QueueSlot(controller, MESH_HEAD, g_headAway, g_headReturn);
+
+        if (g_detailsAway != MESH_NONE)
+            QueueSlot(controller, MESH_WHISKERS, g_detailsAway, g_detailsReturn);
+
+        RebuildController(controller);
+        DetailsHeadBack(t, now);
         g_headAt = now;
         g_headPhase = HEAD_BACK;
         t->meshChangedAt = now;
@@ -1430,6 +2646,7 @@ static bool StepHeadReload(uintptr_t controller, Tracked* t, DWORD now)
         {
             g_headPhase = HEAD_IDLE;
             g_headCharacter = -1;
+            g_headController = 0;
             Log("head rebuild (%S): done", CHARACTER_NAMES[ch]);
             RetryIfEyesKept(ch);
             return false;
@@ -1449,6 +2666,7 @@ static bool StepHeadReload(uintptr_t controller, Tracked* t, DWORD now)
         RebuildController(controller);
         g_headPhase = HEAD_IDLE;
         g_headCharacter = -1;
+        g_headController = 0;
         Log("head rebuild (%S): done (skin colour %d restored)", CHARACTER_NAMES[ch], g_skin);
         RetryIfEyesKept(ch);
         return false;
@@ -1495,6 +2713,7 @@ static void LogCandidate(uintptr_t controller)
 static void OnControllerUpdate(uintptr_t controller)
 {
     DWORD now = GetTickCount();
+    RetryKeptRebuild(controller);
 
     if (now - g_seenCleared > 5000)
     {
@@ -1541,6 +2760,16 @@ static void OnControllerUpdate(uintptr_t controller)
 
     ReleaseSRWLockShared(&g_trackedLock);
 
+    // Another controller at a tracked one's address: found anew at its next update.
+    if (t && AddressReused(controller, t))
+    {
+        Log("%S: controller %016llX is another one now (made at a freed one's address)", CHARACTER_NAMES[t->character],
+            (unsigned long long)controller);
+        Untrack(controller);
+        g_seen[h] = 0;
+        return;
+    }
+
     // Seen even when another thread is applying, so a character updated at
     // the same moment as another still counts as present.
     if (t)
@@ -1586,6 +2815,17 @@ static void OnControllerUpdate(uintptr_t controller)
     if (t && (now - t->firstSeen < settle ||
         (preview && (t->updates < PREVIEW_SETTLE_UPDATES || !SafeRead(controller + 0x10, &owner, sizeof(owner)) || !owner))))
         t = NULL;
+
+    // Nothing of the look while a world loads (see WorldRunning): it is applied
+    // once the game's clock runs.
+    if (t && !WorldRunning(now))
+        t = NULL;
+
+    // A copy's look also waits a while after each Rebuild the game does of it:
+    // 28 ms after the barber's first one, the values written into Damiane's new
+    // copy (her save had none of the plugin's rows yet) crashed a player's game.
+    DWORD rebuiltAt = t && preview ? GameRebuiltAt(controller) : 0;
+    bool copyBuilding = rebuiltAt && now - rebuiltAt < PREVIEW_AFTER_BUILD_MS;
 
     // Settled without appearance values: create them once (not for preview
     // copies; disable.txt "values" leaves it to the barber). The look is
@@ -1642,11 +2882,17 @@ static void OnControllerUpdate(uintptr_t controller)
 
     if (t)
     {
+        UnderwearUpdate(controller, t->character, t->preview);
+        ArmorUpdate(controller, t->character, t->preview);
+#if CC_BARBER
+        BarberArmorUpdate(controller, t->preview);
+#endif
+        HeelsUpdate(controller, t->character, t->preview, now);
         LONG version = g_desiredVersion[t->character];
 
         // Apply at once after a change, and re-check once a second so a look
         // the game restored from the save is corrected again.
-        if (t->appliedVersion != version || now - t->lastCheck >= CHECK_INTERVAL_MS)
+        if (!copyBuilding && (t->appliedVersion != version || now - t->lastCheck >= CHECK_INTERVAL_MS))
         {
             t->lastCheck = now;
             t->appliedVersion = version;
@@ -1657,7 +2903,7 @@ static void OnControllerUpdate(uintptr_t controller)
             else
                 Untrack(controller);
         }
-        else if (t->recolorStep >= 0 && now - t->meshChangedAt >= RECOLOR_DELAYS_MS[t->recolorStep])
+        else if (!copyBuilding && t->recolorStep >= 0 && now - t->meshChangedAt >= RECOLOR_DELAYS_MS[t->recolorStep])
         {
             RequeueBeard(controller, t);
             ReapplyChosenValues(controller, t->character, t->recolorStep >= REBUILD_STEP);
@@ -1668,6 +2914,157 @@ static void OnControllerUpdate(uintptr_t controller)
     }
 
     InterlockedExchange(&g_applying, 0);
+}
+
+// ---------------------------------------------------------------------------
+// The look, fitted before the game builds a character. The game builds a
+// character's look from the controller's lists in three steps, the first one
+// "BuildLook" (rva 831A90 on build 6AF5D198): when a save loads (after the
+// save's lists are copied in), at the barber's Rebuild, and for a part change.
+// The plugin used to put its own changes in afterwards and rebuild - seconds
+// after the character showed: Damiane stood there with a beard after every load
+// (her beard slot's "none" falls back to option 0), a woman Kliff with the man's
+// head. Here the same changes (MenuFitBeforeBuild) go in just before the game
+// builds: nothing shows wrong, and nothing is rebuilt. BuildLook works through
+// the controller's queue of mesh changes (+0xF8: 3 bytes each - slot, option
+// before, option after; their number at +0x100), so a change goes into the
+// queue's entry for the slot (its "after"), or is queued with the game's own
+// function when the slot has none, and into the list as well - as the plugin's
+// later way does (queue, list, Rebuild). What FitCharacter and the look's own
+// way do afterwards stays, as the net. disable.txt "prebuild" leaves it out.
+// ---------------------------------------------------------------------------
+
+typedef void* (__fastcall* BuildLookFn)(uintptr_t controller, void* a, void* b, void* c);
+static BuildLookFn g_originalBuildLook = NULL;
+static const unsigned char BUILD_LOOK_START[] = { 0x48, 0x85, 0xD2, 0x0F, 0x84 };
+static volatile LONG g_fitLogged = 0;
+
+static bool WriteByte(uintptr_t at, uint8_t value)
+{
+    __try
+    {
+        *(uint8_t*)at = value;
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+
+static void FitBeforeBuild(uintptr_t controller)
+{
+    uintptr_t mesh = 0;
+    uint32_t count = 0, marker = 0;
+    Appearance look;
+
+    // A hero's controller with a look from a save (lists and values).
+    if (!IsPlayerLike(controller) || !HasDecorations(controller) || !ReadArrayHeader(controller, 0xA0, &mesh, &count) ||
+        count != MESH_SLOT_COUNT || !ReadLook(controller, &look))
+        return;
+
+    int ch = CharacterOf(controller, &marker);
+
+    if (ch < 0)
+        return;
+
+    uint32_t counts[MESH_SLOT_COUNT];
+    Appearance before = look;
+
+    for (int i = 0; i < MESH_SLOT_COUNT; ++i)
+        counts[i] = ReadMeshOptionCount(controller, i);
+
+    unsigned changed = MenuFitBeforeBuild(ch, &look, counts);
+
+    if (!changed)
+        return;
+
+    // The queue as the game is about to work through it.
+    static const uint32_t QUEUE_MAX = 64;
+    uintptr_t queue = 0;
+    uint32_t queued = 0;
+    uint8_t entries[QUEUE_MAX * 3] = {};
+
+    if (!SafeRead(controller + 0xF8, &queue, sizeof(queue)) || !SafeRead(controller + 0x100, &queued, sizeof(queued)) || queued > QUEUE_MAX ||
+        (queued && (!queue || !SafeRead(queue, entries, queued * 3))))
+        return;
+
+    char text[200] = "";
+    size_t length = 0;
+
+    for (int i = 0; i < MESH_SLOT_COUNT; ++i)
+    {
+        if (!(changed & (1u << i)))
+            continue;
+
+        // The slot's last entry gets the new option as its "after"; a slot without one is queued.
+        int at = -1;
+
+        for (uint32_t k = 0; k < queued; ++k)
+            if (entries[k * 3] == i)
+                at = (int)k;
+
+        const char* how = "queued";
+
+        if (at >= 0)
+        {
+            if (!WriteByte(queue + (size_t)at * 3 + 2, look.mesh[i]))
+                continue;
+
+            how = "in the queue";
+        }
+        else
+        {
+            uint8_t change[3] = { (uint8_t)i, before.mesh[i], look.mesh[i] };
+            g_queueMeshChange(controller + 0xF8, change);
+        }
+
+        WriteByte(mesh + i, look.mesh[i]);
+
+        if (length + 40 < sizeof(text))
+            length += sprintf_s(text + length, sizeof(text) - length, "%smesh %d: %d -> %d (%s)", length ? ", " : "", i, before.mesh[i],
+                                look.mesh[i], how);
+    }
+
+    if (InterlockedIncrement(&g_fitLogged) <= 40)
+    {
+        char was[QUEUE_MAX * 12 + 1] = "";
+        size_t n = 0;
+
+        for (uint32_t k = 0; k < queued && n + 14 < sizeof(was); ++k)
+            n += sprintf_s(was + n, sizeof(was) - n, "%s%d:%d>%d", k ? " " : "", entries[k * 3], entries[k * 3 + 1], entries[k * 3 + 2]);
+
+        Log("%S fitted before the game builds them (controller %016llX): %s; the game's queue was [%s]", CHARACTER_NAMES[ch],
+            (unsigned long long)controller, text, was);
+    }
+}
+
+static void* __fastcall HookedBuildLook(uintptr_t controller, void* a, void* b, void* c)
+{
+    FitBeforeBuild(controller);
+    return g_originalBuildLook(controller, a, b, c);
+}
+
+static void HookBuildLook()
+{
+    void* target = (void*)AddressOf(ADDR_BUILDLOOK);
+
+    if (PartDisabled("prebuild"))
+    {
+        Log("prebuild: switched off (disable.txt) - the look is fitted after the game builds a character");
+        return;
+    }
+
+    // On the known build the start is checked (another plugin's hook on it is fine).
+    if (!target || (AddressesKnownBuild() && !CodeUsable(target, BUILD_LOOK_START, sizeof(BUILD_LOOK_START), "prebuild (the look's build)")) ||
+        MH_CreateHook(target, (void*)&HookedBuildLook, (void**)&g_originalBuildLook) != MH_OK || MH_EnableHook(target) != MH_OK)
+    {
+        g_originalBuildLook = NULL;
+        Log("prebuild: the game's build of a look was not found - the look is fitted after the game builds a character");
+        return;
+    }
+
+    Log("prebuild: the look is fitted before the game builds a character");
 }
 
 static uint64_t __fastcall HookedSlot(uint64_t self, uint64_t a, uint64_t b, uint64_t c)
@@ -1741,6 +3138,7 @@ bool GameInit()
     g_normalizeDecoration = (NormalizeDecorationFn)AddressOf(ADDR_NORMALIZEDECORATION);
     g_queueMeshChange = (QueueMeshChangeFn)AddressOf(ADDR_QUEUEMESHCHANGE);
     g_rebuildRaw = (RebuildFn)AddressOf(ADDR_REBUILD);
+    FindRenderContextCheck();
 
     if (!g_setDecorationRaw || !g_normalizeDecoration || !g_queueMeshChange || !g_rebuildRaw)
     {
@@ -1772,6 +3170,7 @@ bool GameInit()
     VirtualProtect(entry, 8, oldProtect, &oldProtect);
 
     Log("game hooks installed (module base %016llX)", (unsigned long long)g_base);
+    HookBuildLook();
     return true;
 }
 

@@ -123,9 +123,11 @@ def main():
         dropped = [s for s, t in pairs if t.startswith('zz_') and not any(renamed(m) in source_of for m in models_of(s))]
         pairs = [(s, t) for s, t in pairs if s not in dropped]
         import faf_native_female
-        have, named = {s for s, _ in pairs}, game_rule_sources()
+        # Compared without case, as above: a part the game's own rules name (in any case)
+        # can't have a second rule (the game crashes as it starts).
+        have, named = {s.lower() for s, _ in pairs}, {n.lower() for n in game_rule_sources()}
         parts = sorted({p for p, w in faf_native_female.variants() if faf_native_female.KLIFF in w})
-        new = [(p, 'zz_' + p[3:]) for p in parts if p.startswith('cd_') and p not in have and p not in named
+        new = [(p, 'zz_' + p[3:]) for p in parts if p.startswith('cd_') and p.lower() not in have and p.lower() not in named
                and faf_native_female.slot(p) in RESHAPE_SLOTS and any(renamed(m) in source_of for m in models_of(p))]
         pairs += new
         print(f'{len(source_of)} fitted models; {len(new)} more parts reshaped; '

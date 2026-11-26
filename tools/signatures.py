@@ -28,21 +28,23 @@ from pe import Image
 
 TARGETS = [
     # name, rva, kind ('call' = called function, 'ref' = rip-relative data)
-    ('SetDecoration', 0x803AE0, 'call'),
-    ('QueueMeshChange', 0x805120, 'call'),
-    ('Rebuild', 0x7FE1C0, 'call'),
-    ('GrowBytes', 0x441FB0, 'call'),
-    ('LoadXml', 0x160E1C0, 'call'),
-    ('ParseAppearance', 0x2629DC0, 'call'),
-    ('LipSyncPath', 0x3137530, 'call'),
-    ('ManagerPointer', 0x71B6BC0, 'ref'),
-    ('ScaleComponentVtable', 0x5F0C970, 'ref'),
-    ('ScaleObjectVtable', 0x5F0E158, 'ref'),
-    ('AttachPart', 0x2F1BFC0, 'call'),
-    ('WorldPointer', 0x71B5CA0, 'ref'),
-    ('NamesPointer', 0x70D1D60, 'ref'),
-    ('NormalizeDecoration', 0x8039B0, 'call'),
-    ('CameraSettings', 0x716BE08, 'ref'),
+    ('SetDecoration', 0x86B670, 'call'),
+    ('QueueMeshChange', 0x86CC70, 'call'),
+    ('Rebuild', 0x867720, 'call'),
+    ('GrowBytes', 0x42E660, 'call'),
+    ('LoadXml', 0x16DB400, 'call'),
+    ('ParseAppearance', 0x278F2D0, 'call'),
+    ('LipSyncPath', 0x32FD930, 'call'),
+    ('ManagerPointer', 0x73F2178, 'ref'),
+    ('ScaleComponentVtable', 0x61214F0, 'ref'),
+    ('ScaleObjectVtable', 0x6122228, 'ref'),
+    ('AttachPart', 0x30D7CD0, 'call'),
+    ('WorldPointer', 0x73F0D50, 'ref'),
+    ('NamesPointer', 0x730A0E0, 'ref'),
+    ('NormalizeDecoration', 0x86B540, 'call'),
+    ('CameraSettings', 0x73A6348, 'ref'),
+    ('CameraPivotParser', 0x1494FB0, 'call'),
+    ('BuildLook', 0x86B9C0, 'call'),
 ]
 
 PATTERNS_PER_TARGET = 5

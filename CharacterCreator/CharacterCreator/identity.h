@@ -52,6 +52,20 @@ int IdentityLoadedHeight(int ch);    // built with
 // 0 until the game has parsed it.
 float IdentityBaseScale(int ch);
 
+// Head size in percent of the head scale, the same way.
+static const int HEAD_SIZE_MIN = -20, HEAD_SIZE_MAX = 20;
+void IdentityChooseHeadSize(int ch, int size);
+int IdentityHeadSize(int ch);        // chosen
+int IdentityLoadedHeadSize(int ch);  // built with
+float IdentityBaseHeadScale(int ch);
+
+// Whether the character's underwear is hidden (underwear.h).
+void IdentityChooseHideUnderwear(int ch, bool hide);
+bool IdentityHideUnderwear(int ch);
+
+// The body scale in the character's own file, whatever they are built as; 0 if unknown.
+float IdentityOwnScale(int ch);
+
 // What the character was built as. Returns false until the game has built
 // them since the plugin started.
 bool IdentityLoaded(int ch, int* gender, int* race);

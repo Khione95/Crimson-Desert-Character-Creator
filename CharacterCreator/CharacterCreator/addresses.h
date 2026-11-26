@@ -33,6 +33,8 @@ enum AddressId
     ADDR_NAMESPOINTER,
     ADDR_NORMALIZEDECORATION,
     ADDR_APPEARANCETABLEVTABLE,
+    ADDR_CAMERAPIVOTPARSER,
+    ADDR_BUILDLOOK,
     ADDR_COUNT
 };
 
@@ -49,6 +51,16 @@ bool AddressesKnownBuild();
 // must be the expected ones, unless another mod has put a jump there (then
 // the plugin hooks on top of it). Logs which case it was.
 bool FunctionHookable(const void* target, const unsigned char* prologue, size_t size, const char* what);
+
+// What stands at a place in the game's code the plugin knows the bytes of: the
+// expected bytes, another plugin's hook (a jump out of the game's own code - a
+// function hooked there can still be hooked on top, and called), or other code
+// (another game build, or a patch). Logs the hook's module, or the bytes found.
+enum CodeState { CODE_EXPECTED, CODE_HOOKED, CODE_DIFFERENT };
+CodeState ClassifyCode(const void* at, const unsigned char* expected, size_t size, const char* what);
+
+// Expected or hooked by another plugin: fine to hook on top of, or to call.
+bool CodeUsable(const void* at, const unsigned char* expected, size_t size, const char* what);
 
 // Executable memory within reach of a 32-bit jump from target (a hook's stub).
 void* AllocateNear(uintptr_t target, size_t size);

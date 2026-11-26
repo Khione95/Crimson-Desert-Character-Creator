@@ -42,6 +42,90 @@ CHARACTERS = (('meshparam_example_kliff.xml', 'zk', 1), ('meshparam_example_dami
 HEAD_SLOTS = (1, 5)
 BODY_SLOT = 0
 COPY = re.compile(r'_z[kdo]\.pabc$', re.I)
+# Goblin and dwarf faces sit far out from B_face_com (forehead and chin 5-6 cm
+# further than a human's, in the shape; the models are the same size): huge on
+# anyone else's body. The copies have each face bone part of the way back to
+# the human heads' median, to this mean distance from it. A scale would pull in
+# the neck and the back of the head as well, which already match.
+FIT_HEADS = re.compile(r'(?:^|/)(?:cd_)?(?:p[gd][mw]_00_head_|phw_00_head_50_5001)', re.I)     # the human one is as far out
+HUMAN_HEADS = re.compile(r'(?:^|/)(?:cd_)?ph([mw])_00_head_(?!sub)', re.I)
+FACE_ROOT = 'B_face_com'
+FIT_DISTANCE = 0.012        # metres
+# The teeth have a scale of their own in the shape (the lips have none): on a
+# goblin woman, still at their full size, they stand out through the fitted lips.
+TEETH = ('B_Toothup_C', 'B_Toothdown_C')
+RECORD = 196
+_human_faces = {}
+_human_teeth = {}
+
+
+def _tables(data, count):
+    return [20, 20 + RECORD * count + 8] if data[4] == 0x35 else [20]
+
+
+def _human_face(gender):
+    """Bone hash -> the human heads' median local position, for B_face_com's children."""
+    if not _human_faces:
+        import numpy as np
+        bones = pab.read_pab(game_files.read(next(game_files.entries('^' + re.escape(SKELETON) + '$'))))[1]
+        root = next(i for i, b in enumerate(bones) if b['name'] == FACE_ROOT)
+        face = {b['hash'] for b in bones if b['parent'] == root}
+        teeth = {b['hash'] for b in bones if b['name'] in TEETH}
+        rows = {'m': [], 'w': []}
+        scales = {'m': [], 'w': []}
+        for e in game_files.entries('^' + FOLDER + r'.*head.*\.pabc$'):
+            m = HUMAN_HEADS.search(e['path'][len(FOLDER):])
+            if m:
+                data = game_files.read(e)
+                count = struct.unpack_from('<I', data, 16)[0]
+                rows[m.group(1).lower()].append({h: struct.unpack_from('<3f', data, 20 + RECORD * i + 4 + 39 * 4)
+                                                 for i in range(count)
+                                                 for h in [struct.unpack_from('<I', data, 20 + RECORD * i)[0]] if h in face})
+                scales[m.group(1).lower()] += [struct.unpack_from('<3f', data, 20 + RECORD * i + 4 + 42 * 4) for i in range(count)
+                                               if struct.unpack_from('<I', data, 20 + RECORD * i)[0] in teeth]
+        for key, shapes in rows.items():
+            common = set.intersection(*[set(s) for s in shapes])
+            _human_faces[key] = {h: np.median([s[h] for s in shapes], axis=0) for h in common}
+            _human_teeth[key] = (teeth, np.median(scales[key], axis=0))
+    return _human_faces[gender]
+
+
+def fitted(data, path):
+    """The shape a character's copy starts from: a goblin's or dwarf's face fitted
+    to a human's size, any other shape as it is."""
+    if not FIT_HEADS.search(path):
+        return data
+    import numpy as np
+    gender = 'w' if re.search(r'/\d+_p[a-z]w/', '/' + path) else 'm'
+    human = _human_face(gender)
+    count = struct.unpack_from('<I', data, 16)[0]
+    out = bytearray(data)
+    keep = None
+    for table in _tables(data, count):
+        moved = []
+        for i in range(count):
+            at = table + RECORD * i
+            h = struct.unpack_from('<I', data, at)[0]
+            if h in human:
+                moved.append((at, human[h], np.array(struct.unpack_from('<3f', data, at + 4 + 39 * 4))))
+        if keep is None:
+            distance = float(np.mean([np.linalg.norm(p - ref) for _, ref, p in moved]))
+            keep = min(1.0, FIT_DISTANCE / distance)
+        for at, ref, p in moved:
+            new = ref + keep * (p - ref)
+            struct.pack_into('<3f', out, at + 4 + 28 * 4, *new)     # the local matrix's last row
+            struct.pack_into('<3f', out, at + 4 + 39 * 4, *new)     # the position
+        teeth, ref = _human_teeth[gender]
+        for i in range(count):
+            at = table + RECORD * i
+            if struct.unpack_from('<I', data, at)[0] in teeth:
+                old = np.array(struct.unpack_from('<3f', data, at + 4 + 42 * 4))
+                new = ref + keep * (old - ref)
+                struct.pack_into('<3f', out, at + 4 + 42 * 4, *new)     # the scale
+                for row in range(3):                                    # and in the world matrix
+                    r = np.array(struct.unpack_from('<3f', data, at + 4 + row * 16)) * (new[row] / old[row])
+                    struct.pack_into('<3f', out, at + 4 + row * 16, *r)
+    return bytes(out)
 
 
 def original_path(path):
@@ -98,6 +182,8 @@ def build(out_dir, meshparam_dir):
             key = shape.lower()
             if key not in done:
                 data = game_files.read(available[key]) if key in available else None
+                if data and bone == face_bone:
+                    data = fitted(data, key)
                 new = marked(data, bone, steps) if data else None
                 if new is None:
                     done[key] = None

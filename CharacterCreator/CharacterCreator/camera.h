@@ -14,3 +14,17 @@ void CameraMenuClosed();
 
 // Face <-> whole body.
 void CameraToggleView();
+
+// The camera's height on the character, in play and at the barber. The game
+// keeps it per character name (<CharacterPivotHeight> of the camera presets,
+// read at once): an entry for Damiane only, 0.875; without one it behaves as
+// about 0.9. It does not follow the body, so a Kliff built as a small woman or
+// at another height has it above their head. The value that frames every body
+// as the game frames its own characters:
+//
+//   (a man 0.9, a woman Damiane's value) * body scale with the height / own scale
+//
+// The file stays as it is (other mods may replace it); the game gets entries
+// for the others when it reads Damiane's, and they are kept up to date.
+void CameraHeightInit();
+void CameraHeightPoll();

@@ -20,6 +20,7 @@ static const BYTE BUILD_PROLOGUE[] = { 0x4C, 0x89, 0x44, 0x24, 0x18, 0x48, 0x89,
 static const struct { const char* prefix; const char* folder; } OWNERS[] =
 {
     { "unique_kliff_", "1_phm" },
+    { "unique_yann_", "1_phm" },        // the character table gives Yann what it gives a woman Kliff
     { "unique_oongka_", "1_phm" },
     { "unique_damian_", "2_phw" },
 };
@@ -66,16 +67,17 @@ static void* __fastcall HookedBuild(void* out, const char* folder, const char* l
     {
         const char* wanted = folder && line ? FolderOf(line) : NULL;
         const char* leaf = wanted ? PlayerLeaf(folder) : NULL;
+        bool moved = leaf && _stricmp(leaf, wanted) != 0 && Redirect(folder, wanted, redirected, sizeof(redirected));
 
-        if (leaf && _stricmp(leaf, wanted) != 0 && Redirect(folder, wanted, redirected, sizeof(redirected)))
-        {
+        if (moved)
             use = redirected;
 
-            static volatile LONG logged = 0;
+        static volatile LONG logged = 0;
 
-            if (InterlockedIncrement(&logged) <= 5)
-                Log("lip sync: %s from %s instead of %s", line, redirected, folder);
-        }
+        if (folder && line && PartDisabled("mouthlog"))
+            Log("lip sync: %s in %s", line, use);
+        else if (moved && InterlockedIncrement(&logged) <= 5)
+            Log("lip sync: %s from %s instead of %s", line, redirected, folder);
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {

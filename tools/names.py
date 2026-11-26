@@ -26,11 +26,12 @@ RENAMES_FILE = os.path.join(HERE, 'game_data', 'part_renames.json')
 _renames = None
 
 
-# Chosen by hand. "No beard" is a beard option naming a model without a part
-# (it shows nothing): the women's eyebrow model was one, but since the update
-# it is a part (an eyebrow on the face) - a men's eyebrow model the game has
-# without a part stands in (the plugin's NO_BEARD_MESH, menu.cpp).
-OVERRIDES = {'cd_phw_00_eyebrow_00_0001': 'phm_00_eyebrow_00_0004',
+# Chosen by hand. "None" (no beard, hair, head or face details) names the
+# game's own empty part, which shows nothing (the plugin's NO_BEARD_MESH,
+# menu.cpp). It was a model without a part (the women's eyebrow, then
+# phm_00_eyebrow_00_0004 after the 2026-10-30 update), but DMM 4.6.4 refuses
+# lists with a name no part table has once another mod's file joins them.
+OVERRIDES = {'cd_phw_00_eyebrow_00_0001': 'cd_phm_00_bag_belt_empty',
              # Only its player version is left.
              'cd_phm_00_beard_00_0005_06': 'phm_00_beard_00_0005_06_player'}
 

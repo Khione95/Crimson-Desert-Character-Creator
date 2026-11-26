@@ -1,7 +1,7 @@
 #pragma once
 
-// Live height preview: each character's drawn body scale is set while they
-// are in the game, so a new height shows at once. Only the drawing follows:
+// Live height and head size preview: each character's drawn body and head scale
+// are set while they are in the game, so a new value shows at once. Only the drawing follows:
 // the skeleton and animations keep the scale the character was built with
 // (arms and shoulders look off when moving) until the game is restarted and
 // the base character file brings the height in (see identity.h). Changing the

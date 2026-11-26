@@ -38,6 +38,10 @@ void OverlaySetCallbacks(OverlayDrawFn draw, OverlayKeyFn key);
 void OverlaySetVisible(bool visible);
 bool OverlayVisible();
 
+// True once when the editor is open but cannot be drawn (see MenuOnScreen): the
+// plugin's thread then closes it.
+bool OverlayCloseAsked();
+
 // Keeps drawing while the editor is closed (for a notice); keys stay with the game.
 void OverlaySetDrawing(bool drawing);
 

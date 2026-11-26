@@ -31,6 +31,7 @@ bool MenuDataLoad(const char* folder, MenuData* out)
 
     memset(out->textureCounts, 0, sizeof(out->textureCounts));
     memset(out->params, 0, sizeof(out->params));
+    memset(out->ownPalette, 0xFF, sizeof(out->ownPalette));
     out->loadedGender = -1;
     out->loadedRace = -1;
     out->markerSlot = -1;
@@ -110,6 +111,13 @@ bool MenuDataLoad(const char* folder, MenuData* out)
 
             out->params[index] = { true, lo, hi, def, palette };
             ++params;
+        }
+        else if (strcmp(kind, "ownpalette") == 0)
+        {
+            int ch, index, palette;
+
+            if (sscanf_s(line, "ownpalette %d %d %d", &ch, &index, &palette) == 3 && ch >= 0 && ch < 3 && index >= 0 && index < 250)
+                out->ownPalette[ch][index] = palette;
         }
         else if (strcmp(kind, "marker") == 0)
         {

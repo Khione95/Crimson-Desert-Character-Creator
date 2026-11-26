@@ -1,6 +1,8 @@
 #include "pch.h"
 #include "faceshape.h"
+#include "bodyfile.h"
 #include "game.h"
+#include "headspare.h"
 #include "log.h"
 #include "switches.h"
 
@@ -8,6 +10,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -24,21 +27,6 @@ struct FacePrint
     int gender;         // 0 men's rig, 1 women's
     float pos[9];       // FACE_PRINT_BONES' positions
     float tag[3];       // FACE_TAG_BONE's, unmarked
-};
-
-// Body Shape (data only so far; the writing and the editor tab are to come).
-struct BodyMove
-{
-    uint8_t slider;
-    uint32_t bone;
-    float sx, sy, sz;   // scale added on the bone's local axes at +100
-};
-
-struct BodyPrint
-{
-    int gender;
-    float tag[3];       // BODY_TAG_BONE's position, unmarked
-    int records;
 };
 
 #include "faceshape_data.inc"
@@ -489,16 +477,43 @@ static int Write(Block& b, const int8_t* values)
 // Body Shape
 // ---------------------------------------------------------------------------
 //
-// A body's shape loads like a face's (0x90-byte records). The sliders change
-// a bone's scale and its local matrix's rows with it: both show when the
-// character is rebuilt (the shape scale, +0x68, does not).
+// A body's shape loads like a face's (0x90-byte records). The sliders move,
+// turn and size bones, as the game's own body types do. On a rebuild the game
+// builds a bone as its matrix rows (with its place) times its parent's whole
+// matrix: a size on a bone's rows reaches its children along the parent's
+// axes, their places too; the rotation at +0x4C and the shape scale at +0x68
+// are not read again (in game, 2026-11-02: "bodyrule", then Muscle making
+// women's arms long). So a bone's rows are its size x turn x rows as loaded x
+// one over its parent's size (on the parent's axes), its place over the
+// parent's size: each bone ends up with its own size, turn and place.
 
 static const size_t RECORD_SCALE = 0x40;
 static const size_t RECORD_ROWS = 48;       // the matrix's first three rows, bytes
+static const int BODY_WRITTEN = 12;         // per record: position, log size, turn, the parent's log size
+static const float BODY_LOG_SIZE_LIMIT = 1.2f;  // a bone's size stays within x0.3..x3.3
 
 static int8_t g_bodyValue[CHARACTER_COUNT][BODY_SLIDER_COUNT];
 static int8_t g_savedBodyValue[CHARACTER_COUNT][BODY_SLIDER_COUNT];
 static bool g_bodyTouched[CHARACTER_COUNT];     // a shape of theirs was changed: it goes back when the sliders do
+
+// Body Shape baked into the characters' copies of the shape files (bodyfile.h)
+// as the game starts, and again when the values change (a save with others
+// loaded), each time with a stamp of its own: a copy in memory tells by its
+// stamp which file it was read from, and only the difference to that file's
+// values is written into it. Stamp 0 is the package's file, without values.
+static const int BODY_PRINT_COUNT = (int)(sizeof(BODY_PRINTS) / sizeof(BODY_PRINTS[0]));
+static int8_t g_stampValue[CHARACTER_COUNT][BODY_PRINT_COUNT][BODY_STAMPS + 1][BODY_SLIDER_COUNT];
+static bool g_stampKnown[CHARACTER_COUNT][BODY_PRINT_COUNT][BODY_STAMPS + 1];
+static int8_t g_diskValue[CHARACTER_COUNT][BODY_SLIDER_COUNT];     // in the character's files now
+static bool g_diskKnown[CHARACTER_COUNT];                           // CC writes them (DMM serves them)
+static int g_diskStamp[CHARACTER_COUNT];
+static int g_lastStamp[CHARACTER_COUNT];
+static const DWORD FILE_QUIET_MS = 3000;    // the files follow the sliders once they rest this long
+static const DWORD LOAD_WINDOW_MS = 30000;  // after a character appears: the game may still read the files
+static const DWORD LOOK_AGAIN_MS = 60000;   // after the files are written: a copy of an older one may be shown
+static DWORD g_diskWrittenAt[CHARACTER_COUNT];
+static int8_t g_keptValue[CHARACTER_COUNT][BODY_SLIDER_COUNT];     // as last written to body_shape.txt
+static std::string g_keptPath;
 static bool g_faceTouched[CHARACTER_COUNT];
 static int g_shownBody[CHARACTER_COUNT] = { -2, -2, -2 };
 
@@ -510,8 +525,49 @@ struct BodyBlock
     std::vector<uint32_t> hashes;
     std::vector<float> rows;        // 12 floats per record, as loaded
     std::vector<float> scale;       // 3 floats per record, as loaded
-    std::vector<float> factors;     // 3 floats per record: what is written now
+    std::vector<float> pos;         // 3 floats per record, as loaded
+    std::vector<int> parent;        // the parent's record (-1: none in the shape)
+    std::vector<float> written;     // BODY_WRITTEN floats per record: what is written now
+    int stamp;                      // of the file it was read from (bodyfile.h)
 };
+
+// The parent of each bone, by name hash, per gender.
+static const std::unordered_map<uint32_t, uint32_t>& BodyParents(bool women)
+{
+    static std::unordered_map<uint32_t, uint32_t> parents[2];
+    std::unordered_map<uint32_t, uint32_t>& out = parents[women ? 1 : 0];
+
+    if (out.empty())
+    {
+        const uint32_t(*table)[2] = women ? BODY_PARENTS_WOMEN : BODY_PARENTS_MEN;
+        size_t count = women ? sizeof(BODY_PARENTS_WOMEN) / sizeof(BODY_PARENTS_WOMEN[0]) : sizeof(BODY_PARENTS_MEN) / sizeof(BODY_PARENTS_MEN[0]);
+
+        for (size_t i = 0; i < count; ++i)
+            out[table[i][0]] = table[i][1];
+    }
+
+    return out;
+}
+
+static void FindBodyParents(BodyBlock& b)
+{
+    const std::unordered_map<uint32_t, uint32_t>& parents = BodyParents(BODY_PRINTS[b.print].gender != 0);
+    std::unordered_map<uint32_t, int> record;
+
+    for (size_t i = 0; i < b.hashes.size(); ++i)
+        record[b.hashes[i]] = (int)i;
+
+    b.parent.assign(b.hashes.size(), -1);
+
+    for (size_t i = 0; i < b.hashes.size(); ++i)
+    {
+        auto p = parents.find(b.hashes[i]);
+        auto r = p != parents.end() ? record.find(p->second) : record.end();
+
+        if (r != record.end())
+            b.parent[i] = r->second;
+    }
+}
 
 static std::vector<BodyBlock> g_bodies;
 static std::unordered_set<uint32_t> g_bodyBones;
@@ -575,6 +631,30 @@ void BodyMarkSaved(int ch)
         memcpy(g_savedBodyValue[ch], g_bodyValue[ch], sizeof(g_bodyValue[ch]));
 }
 
+// Another body fits the mark bone's place better: some bodies' mark bones lie
+// about one mark step apart (phm_00_nude_40_6001 and phm_00_nude_00_0001), so
+// Damiane's copy of one passed for Kliff's of the other, and got his values.
+static bool OtherPrintFitsBetter(int print, int mark, const float* tag)
+{
+    const BodyPrint& p = BODY_PRINTS[print];
+    float own = fabsf(tag[2] - (p.tag[2] + mark * FACE_TAG_STEP));
+
+    for (int other = 0; other < BODY_PRINT_COUNT; ++other)
+    {
+        const BodyPrint& o = BODY_PRINTS[other];
+
+        if (other == print || o.records != p.records || o.gender != p.gender ||
+            fabsf(tag[0] - o.tag[0]) > PRINT_TOLERANCE || fabsf(tag[1] - o.tag[1]) > PRINT_TOLERANCE)
+            continue;
+
+        for (int m = 0; m <= CHARACTER_COUNT; ++m)
+            if (fabsf(tag[2] - (o.tag[2] + m * FACE_TAG_STEP)) + 1e-5f < own)
+                return true;
+    }
+
+    return false;
+}
+
 // The block around a record of the mark bone, if it is the body with that
 // mark: the mark bone where it should be, as many records as the file has.
 static bool BodyBounds(uintptr_t record, uintptr_t start, uintptr_t end, int print, int mark, uintptr_t* firstOut)
@@ -583,7 +663,7 @@ static bool BodyBounds(uintptr_t record, uintptr_t start, uintptr_t end, int pri
     const float* tag = (const float*)(record + RECORD_POSITION);
 
     if (fabsf(tag[0] - p.tag[0]) > PRINT_TOLERANCE || fabsf(tag[1] - p.tag[1]) > PRINT_TOLERANCE ||
-        fabsf(tag[2] - (p.tag[2] + mark * FACE_TAG_STEP)) > FACE_TAG_STEP / 3)
+        fabsf(tag[2] - (p.tag[2] + mark * FACE_TAG_STEP)) > FACE_TAG_STEP / 3 || OtherPrintFitsBetter(print, mark, tag))
         return false;
 
     uintptr_t first = record;
@@ -631,7 +711,7 @@ static int ScanBodyRegion(uintptr_t start, size_t size, int print, int mark, uin
     return found;
 }
 
-static bool CopyBodyRecords(uintptr_t first, size_t count, uint32_t* hashes, float* rows, float* scale)
+static bool CopyBodyRecords(uintptr_t first, size_t count, uint32_t* hashes, float* rows, float* scale, float* pos)
 {
     __try
     {
@@ -641,6 +721,7 @@ static bool CopyBodyRecords(uintptr_t first, size_t count, uint32_t* hashes, flo
             hashes[i] = *(const uint32_t*)(r + RECORD_HASH);
             memcpy(&rows[i * 12], (const void*)r, RECORD_ROWS);
             memcpy(&scale[i * 3], (const void*)(r + RECORD_SCALE), 12);
+            memcpy(&pos[i * 3], (const void*)(r + RECORD_POSITION), 12);
         }
 
         return true;
@@ -664,6 +745,12 @@ static bool BodyStillThere(const BodyBlock& b)
             if (*(const uint32_t*)(r + RECORD_HASH) != b.hashes[i] || m[3] != 1.0f ||
                 fabsf(m[0] - q[0]) > 1e-5f || fabsf(m[1] - q[1]) > 1e-5f || fabsf(m[2] - q[2]) > 1e-5f)
                 return false;
+
+            // Still the character's: a block freed and used again for another
+            // copy of the same body (another character's, an NPC's) has the
+            // same bones, its mark bone elsewhere.
+            if (b.hashes[i] == BODY_TAG_BONE && fabsf(q[2] - (BODY_PRINTS[b.print].tag[2] + b.mark * FACE_TAG_STEP)) > FACE_TAG_STEP / 3)
+                return false;
         }
 
         return true;
@@ -674,36 +761,61 @@ static bool BodyStillThere(const BodyBlock& b)
     }
 }
 
-// A body's rows and scale as first loaded, per print and mark (see g_faceBase).
+// A body's rows, scale and positions as first loaded, per print and mark (see g_faceBase).
 struct BodyBase
 {
-    std::vector<float> rows, scale;
+    std::vector<float> rows, scale, pos;
 };
 
 static std::unordered_map<int, BodyBase> g_bodyBase;
 
+// A bone the sliders write: moved by one, or the child of one (made up for its size).
 static bool SliderMovesBone(bool women, uint32_t bone)
 {
     const BodyMove* moves = women ? BODY_MOVES_WOMEN : BODY_MOVES_MEN;
     size_t count = women ? sizeof(BODY_MOVES_WOMEN) / sizeof(BodyMove) : sizeof(BODY_MOVES_MEN) / sizeof(BodyMove);
+    const std::unordered_map<uint32_t, uint32_t>& parents = BodyParents(women);
+    auto p = parents.find(bone);
+    uint32_t parent = p != parents.end() ? p->second : 0;
 
     for (size_t m = 0; m < count; ++m)
-        if (moves[m].bone == bone)
+        if (moves[m].bone == bone || (parent && moves[m].bone == parent))
             return true;
 
     return false;
 }
 
-// A new copy starts from the first loaded values on the bones the sliders
-// change: an old copy holds what was written to it, which is written over.
+static int BodyBaseKey(int print, int mark, int stamp)
+{
+    return (print * 4 + mark) * (BODY_STAMPS + 1) + stamp;
+}
+
+// The stamp of the file a copy was read from (bodyfile.h): its mark bone's place.
+static int StampOf(const BodyBlock& b)
+{
+    for (size_t i = 0; i < b.hashes.size(); ++i)
+        if (b.hashes[i] == BODY_TAG_BONE)
+        {
+            long x = lroundf((b.pos[i * 3] - BODY_PRINTS[b.print].tag[0]) / BODY_STAMP_STEP);
+            long y = lroundf((b.pos[i * 3 + 1] - BODY_PRINTS[b.print].tag[1]) / BODY_STAMP_STEP);
+            return x >= 0 && x < BODY_STAMP_SIDE && y >= 0 && y < BODY_STAMP_SIDE ? (int)(x + y * BODY_STAMP_SIDE) : 0;
+        }
+
+    return 0;
+}
+
+// A new copy starts from the first loaded values (of a copy of the same file)
+// on the bones the sliders change: an old copy holds what was written to it,
+// which is written over.
 static void FromBodyBase(BodyBlock& b)
 {
-    BodyBase& base = g_bodyBase[b.print * 4 + b.mark];
+    BodyBase& base = g_bodyBase[BodyBaseKey(b.print, b.mark, b.stamp)];
 
     if (base.rows.empty())
     {
         base.rows = b.rows;
         base.scale = b.scale;
+        base.pos = b.pos;
         return;
     }
 
@@ -715,12 +827,16 @@ static void FromBodyBase(BodyBlock& b)
     for (size_t i = 0; i < b.hashes.size(); ++i)
     {
         if (!SliderMovesBone(women, b.hashes[i]) || (memcmp(&b.rows[i * 12], &base.rows[i * 12], RECORD_ROWS) == 0 &&
-                                                     memcmp(&b.scale[i * 3], &base.scale[i * 3], 12) == 0))
+                                                     memcmp(&b.scale[i * 3], &base.scale[i * 3], 12) == 0 &&
+                                                     memcmp(&b.pos[i * 3], &base.pos[i * 3], 12) == 0))
             continue;
 
         memcpy(&b.rows[i * 12], &base.rows[i * 12], RECORD_ROWS);
         memcpy(&b.scale[i * 3], &base.scale[i * 3], 12);
-        b.factors[i * 3] = b.factors[i * 3 + 1] = b.factors[i * 3 + 2] = 0;     // differs from any wanted factor
+        memcpy(&b.pos[i * 3], &base.pos[i * 3], 12);
+
+        for (int k = 0; k < BODY_WRITTEN; ++k)
+            b.written[i * BODY_WRITTEN + k] = 1e30f;    // differs from anything wanted
     }
 }
 
@@ -780,13 +896,17 @@ static std::vector<BodyBlock*> BodyShapes(int print, int mark, bool rescan = fal
                 b.hashes.resize(count);
                 b.rows.resize(count * 12);
                 b.scale.resize(count * 3);
-                b.factors.assign(count * 3, 1.0f);
+                b.pos.resize(count * 3);
+                b.written.assign(count * BODY_WRITTEN, 0.0f);
 
-                if (CopyBodyRecords(b.base, count, b.hashes.data(), b.rows.data(), b.scale.data()))
+                if (CopyBodyRecords(b.base, count, b.hashes.data(), b.rows.data(), b.scale.data(), b.pos.data()))
                 {
+                    b.stamp = StampOf(b);
+                    FindBodyParents(b);
                     FromBodyBase(b);
                     g_bodies.push_back(b);
                     ++found;
+                    Log("body shape: a copy of print %d (mark %d) read from the file with stamp %d", print, mark, b.stamp);
                 }
             }
         }
@@ -806,30 +926,68 @@ static std::vector<BodyBlock*> BodyShapes(int print, int mark, bool rescan = fal
     return out;
 }
 
-// Writes the records whose factors changed: the rows (each by its axis's
-// factor) and the scale.
-static bool WriteBodyRecords(uintptr_t base, size_t count, const float* rows, const float* scale, const float* target, const float* written)
+// A rotation vector's matrix (column form, Rodrigues).
+static void TurnMatrix(const float* w, float c[3][3])
+{
+    float angle = sqrtf(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]);
+
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j)
+            c[i][j] = i == j ? 1.0f : 0.0f;
+
+    if (angle < 1e-8f)
+        return;
+
+    float x = w[0] / angle, y = w[1] / angle, z = w[2] / angle;
+    float s = sinf(angle), v = 1.0f - cosf(angle);
+    float k[3][3] = { { 0, -z, y }, { z, 0, -x }, { -y, x, 0 } };
+
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j)
+        {
+            float kk = k[i][0] * k[0][j] + k[i][1] * k[1][j] + k[i][2] * k[2][j];
+            c[i][j] += s * k[i][j] + v * kk;
+        }
+}
+
+// Writes the records whose wanted change differs from what is written: the
+// rows turned (row a of the new rows is sum over j of C[j][a] x row j: the
+// turn in the bone's own frame), sized along the new axes and each column over
+// the parent's size on that axis; the scale with them; the position, over the
+// parent's size, in both places it is kept.
+static bool WriteBodyRecords(const BodyBlock& b, const float* target)
 {
     __try
     {
-        for (size_t i = 0; i < count; ++i)
+        for (size_t i = 0; i < b.hashes.size(); ++i)
         {
-            const float* f = &target[i * 3];
+            const float* f = &target[i * BODY_WRITTEN];
 
-            if (memcmp(f, &written[i * 3], 12) == 0)
+            if (memcmp(f, &b.written[i * BODY_WRITTEN], BODY_WRITTEN * sizeof(float)) == 0)
                 continue;
 
-            uintptr_t r = base + i * RECORD;
+            uintptr_t r = b.base + i * RECORD;
             float* m = (float*)r;
             float* s = (float*)(r + RECORD_SCALE);
+            float* p = (float*)(r + RECORD_POSITION);
+            const float* rows = &b.rows[i * 12];
+            float c[3][3];
+            TurnMatrix(f + 6, c);
 
-            for (int axis = 0; axis < 3; ++axis)
+            float over[3] = { expf(-f[9]), expf(-f[10]), expf(-f[11]) };
+
+            for (int a = 0; a < 3; ++a)
             {
-                for (int k = 0; k < 3; ++k)
-                    m[axis * 4 + k] = rows[i * 12 + axis * 4 + k] * f[axis];
+                float size = expf(f[3 + a]);
 
-                s[axis] = scale[i * 3 + axis] * f[axis];
+                for (int k = 0; k < 3; ++k)
+                    m[a * 4 + k] = (c[0][a] * rows[k] + c[1][a] * rows[4 + k] + c[2][a] * rows[8 + k]) * size * over[k];
+
+                s[a] = b.scale[i * 3 + a] * size * over[a];
             }
+
+            for (int k = 0; k < 3; ++k)
+                m[12 + k] = p[k] = (b.pos[i * 3 + k] + f[k]) * over[k];
         }
 
         return true;
@@ -840,6 +998,9 @@ static bool WriteBodyRecords(uintptr_t base, size_t count, const float* rows, co
     }
 }
 
+// A slider takes its +100 or -100 end, by its share; several sliders on a
+// bone add up (positions, log sizes, turn vectors). Every bone whose parent is
+// sized is written too (never CC's mark bone: copies are found by it).
 static int WriteBody(BodyBlock& b, const int8_t* values)
 {
     bool women = BODY_PRINTS[b.print].gender != 0;
@@ -850,34 +1011,65 @@ static int WriteBody(BodyBlock& b, const int8_t* values)
     for (size_t i = 0; i < b.hashes.size(); ++i)
         record[b.hashes[i]] = i;
 
-    std::vector<float> target(b.hashes.size() * 3, 1.0f);
+    std::vector<float> target(b.hashes.size() * BODY_WRITTEN, 0.0f);
 
-    for (size_t m = 0; m < count; ++m)
+    // The shape as loaded already has the values its file was baked with: only
+    // the difference goes into memory (the character's mark tells whose file,
+    // its stamp which).
+    static const int8_t NONE[BODY_SLIDER_COUNT] = {};
+    const int8_t* baked = b.mark >= 1 && b.mark <= CHARACTER_COUNT && g_stampKnown[b.mark - 1][b.print][b.stamp]
+        ? g_stampValue[b.mark - 1][b.print][b.stamp] : NONE;
+
+    for (size_t m = 0; m < 2 * count; ++m)
     {
-        int v = values[moves[m].slider];
-        auto it = record.find(moves[m].bone);
+        const BodyMove& move = moves[m % count];
+        int v = m < count ? values[move.slider] : baked[move.slider];
+        auto it = record.find(move.bone);
 
-        if (!v || it == record.end())
+        if (!v || (v > 0) != (move.end == 0) || it == record.end())
             continue;
 
-        float* f = &target[it->second * 3];
-        f[0] += moves[m].sx * v / 100.0f;
-        f[1] += moves[m].sy * v / 100.0f;
-        f[2] += moves[m].sz * v / 100.0f;
+        float share = (v > 0 ? v : -v) / 100.0f * (m < count ? 1.0f : -1.0f);
+        float* f = &target[it->second * BODY_WRITTEN];
+
+        for (int k = 0; k < 3; ++k)
+        {
+            f[k] += move.pos[k] * share;
+            f[3 + k] += move.scale[k] * share;
+            f[6 + k] += move.turn[k] * share;
+        }
     }
 
-    for (float& f : target)
-        f = f < 0.2f ? 0.2f : f;
+    for (size_t i = 0; i < b.hashes.size(); ++i)
+        for (int k = 3; k < 6; ++k)
+        {
+            float& f = target[i * BODY_WRITTEN + k];
+            f = f < -BODY_LOG_SIZE_LIMIT ? -BODY_LOG_SIZE_LIMIT : f > BODY_LOG_SIZE_LIMIT ? BODY_LOG_SIZE_LIMIT : f;
+        }
+
+    for (size_t i = 0; i < b.hashes.size(); ++i)
+    {
+        float* f = &target[i * BODY_WRITTEN];
+
+        if (b.hashes[i] == BODY_TAG_BONE)
+        {
+            memset(f, 0, BODY_WRITTEN * sizeof(float));
+            continue;
+        }
+
+        if (b.parent[i] >= 0)
+            memcpy(f + 9, &target[b.parent[i] * BODY_WRITTEN + 3], 3 * sizeof(float));
+    }
 
     int moved = 0;
 
     for (size_t i = 0; i < b.hashes.size(); ++i)
-        moved += memcmp(&target[i * 3], &b.factors[i * 3], 12) != 0;
+        moved += memcmp(&target[i * BODY_WRITTEN], &b.written[i * BODY_WRITTEN], BODY_WRITTEN * sizeof(float)) != 0;
 
-    if (moved && !WriteBodyRecords(b.base, b.hashes.size(), b.rows.data(), b.scale.data(), target.data(), b.factors.data()))
+    if (moved && !WriteBodyRecords(b, target.data()))
         return -1;
 
-    b.factors = target;
+    b.written = target;
     return moved;
 }
 
@@ -938,8 +1130,11 @@ static void CurrentPrints(int ch, int prints[2])
     if (!ShownLook(ch, &look))
         return;
 
-    if (look.mesh[MESH_HEAD] != MESH_NONE)
-        prints[0] = FACE_OPTION_PRINT[ch][0][look.mesh[MESH_HEAD]];
+    // A spare (headspare.h) has the face shape of the head it was made.
+    int head = look.mesh[MESH_HEAD] != MESH_NONE && HeadSpareIs(ch, look.mesh[MESH_HEAD]) ? HeadSpareHead(ch, look.mesh[MESH_HEAD]) : look.mesh[MESH_HEAD];
+
+    if (head >= 0 && head != MESH_NONE)
+        prints[0] = FACE_OPTION_PRINT[ch][0][head];
 
     if (look.mesh[MESH_WHISKERS] != MESH_NONE)
         prints[1] = FACE_OPTION_PRINT[ch][1][look.mesh[MESH_WHISKERS]];
@@ -960,6 +1155,219 @@ static int CurrentBody(int ch)
     return BODY_OPTION_PRINT[ch][look.mesh[MESH_BODY]];
 }
 
+// The values differ from those a copy of the shown body was read with (its
+// stamp), or, before one is found, from those in the character's files.
+static bool BodyDiffers(int ch, const int8_t* values, int body)
+{
+    static const int8_t NONE[BODY_SLIDER_COUNT] = {};
+
+    if (body < 0 || body >= BODY_PRINT_COUNT)
+        return false;
+
+    bool found = false;
+
+    for (const BodyBlock& b : g_bodies)
+        if (b.print == body && b.mark == ch + 1)
+        {
+            found = true;
+
+            if (memcmp(values, g_stampKnown[ch][body][b.stamp] ? g_stampValue[ch][body][b.stamp] : NONE, BODY_SLIDER_COUNT) != 0)
+                return true;
+        }
+
+    // None found yet: the files' values, or any while the files were written
+    // a moment ago (the game may have read the body just before: its copy is
+    // looked for and given the difference).
+    if (found)
+        return false;
+
+    return memcmp(values, g_diskKnown[ch] ? g_diskValue[ch] : NONE, BODY_SLIDER_COUNT) != 0 ||
+        (g_diskWrittenAt[ch] && GetTickCount() - g_diskWrittenAt[ch] < LOOK_AGAIN_MS);
+}
+
+// The values written for the next start (body_shape.txt: "<character> <slider> <value>").
+static void KeepBodyValues()
+{
+    bool same = true;
+
+    for (int ch = 0; ch < CHARACTER_COUNT; ++ch)
+        same = same && memcmp(g_keptValue[ch], g_bodyValue[ch], BODY_SLIDER_COUNT) == 0;
+
+    FILE* f = NULL;
+
+    if (same || g_keptPath.empty() || fopen_s(&f, g_keptPath.c_str(), "w") != 0 || !f)
+        return;
+
+    fprintf(f, "# Body Shape as last set, baked into the body files when the game starts\n");
+
+    for (int ch = 0; ch < CHARACTER_COUNT; ++ch)
+        for (int i = 0; i < BODY_SLIDER_COUNT; ++i)
+            if (g_bodyValue[ch][i])
+                fprintf(f, "%d %d %d\n", ch, i, g_bodyValue[ch][i]);
+
+    fclose(f);
+    memcpy(g_keptValue, g_bodyValue, sizeof(g_keptValue));
+}
+
+static int WriteBodyFile(int ch, int print, const int8_t* values, int stamp)
+{
+    bool women = BODY_PRINTS[print].gender != 0;
+    BodySkeleton s;
+    s.moves = women ? BODY_MOVES_WOMEN : BODY_MOVES_MEN;
+    s.moveCount = women ? sizeof(BODY_MOVES_WOMEN) / sizeof(BodyMove) : sizeof(BODY_MOVES_MEN) / sizeof(BodyMove);
+    s.parents = women ? BODY_PARENTS_WOMEN : BODY_PARENTS_MEN;
+    s.rest = women ? BODY_REST_WOMEN : BODY_REST_MEN;
+    s.bones = women ? sizeof(BODY_PARENTS_WOMEN) / sizeof(BODY_PARENTS_WOMEN[0]) : sizeof(BODY_PARENTS_MEN) / sizeof(BODY_PARENTS_MEN[0]);
+    s.markBone = BODY_TAG_BONE;
+
+    // The character's copy: the game's file with _zk, _zd or _zo.
+    std::string path = std::string("character/binary/skeletonvariation/") + BODY_PRINTS[print].path;
+    path.insert(path.size() - 5, std::string("_z") + "kdo"[ch]);
+    return BodyFileWrite(path.c_str(), s, values, BODY_SLIDER_COUNT, stamp);
+}
+
+// Every body in the character's list: whichever the save wears reads its
+// values from the file. The values are the character's, for any body; the
+// body `first` (the one worn) first, the game may be about to read it.
+static int WriteCharacterFiles(int ch, const int8_t* values, int stamp, int* files, int first = -1)
+{
+    bool done[BODY_PRINT_COUNT] = {};
+    int written = 0;
+    *files = 0;
+
+    for (int option = -1; option < 256; ++option)
+    {
+        int print = option < 0 ? first : BODY_OPTION_PRINT[ch][option];
+
+        if (print < 0 || print >= BODY_PRINT_COUNT || done[print])
+            continue;
+
+        done[print] = true;
+        int r = WriteBodyFile(ch, print, values, stamp);
+
+        if (r < 0)
+            continue;
+
+        ++*files;
+        written += r;
+        memcpy(g_stampValue[ch][print][stamp], values, BODY_SLIDER_COUNT);
+        g_stampKnown[ch][print][stamp] = true;
+
+        // A stamp used again: its first copy is that of the new file.
+        if (stamp)
+            g_bodyBase.erase(BodyBaseKey(print, ch + 1, stamp));
+    }
+
+    return written;
+}
+
+// A stamp for the character's next files: none for no values; else the next
+// one not used yet this session (a copy not found yet may hold any earlier
+// one). -1: all used (the files then stay as they are until a restart).
+static int NextStamp(int ch, const int8_t* values)
+{
+    static const int8_t NONE[BODY_SLIDER_COUNT] = {};
+
+    if (memcmp(values, NONE, BODY_SLIDER_COUNT) == 0)
+        return 0;
+
+    if (g_lastStamp[ch] >= BODY_STAMPS)
+    {
+        static bool s_logged[CHARACTER_COUNT];
+
+        if (!s_logged[ch])
+        {
+            s_logged[ch] = true;
+            Log("body file: %S's %d file stamps of this session are used up - the body files follow Body Shape again after a restart",
+                CHARACTER_NAMES[ch], BODY_STAMPS);
+        }
+
+        return -1;
+    }
+
+    return ++g_lastStamp[ch];
+}
+
+// The files follow the values (a save with others loaded, the barber's
+// sliders), so the next copy the game reads has them baked in: soon after the
+// character appears (a load: the game may still be reading its files), else
+// once the sliders have rested a while.
+static void KeepBodyFiles(int ch, DWORD now)
+{
+    if (StandIn(ch) || !g_diskKnown[ch])
+        return;
+
+    int8_t values[BODY_SLIDER_COUNT];
+    memcpy(values, g_bodyValue[ch], sizeof(values));
+
+    if (memcmp(values, g_diskValue[ch], BODY_SLIDER_COUNT) == 0)
+        return;
+
+    // Soon after a load the game may read the files any moment: only a short
+    // wait, so values that come in steps are written once.
+    bool loading = now - g_presentSince[ch] < LOAD_WINDOW_MS;
+
+    if (now - g_changedAt[ch] < (loading ? QUIET_MS : FILE_QUIET_MS))
+        return;
+
+    int stamp = NextStamp(ch, values);
+
+    if (stamp < 0)
+        return;
+
+    int files = 0;
+    int written = WriteCharacterFiles(ch, values, stamp, &files, CurrentBody(ch));
+    memcpy(g_diskValue[ch], values, BODY_SLIDER_COUNT);
+    g_diskStamp[ch] = stamp;
+    g_diskWrittenAt[ch] = now ? now : 1;
+    Log("body file: %S's %d body file(s) written again with stamp %d, %d changed%s", CHARACTER_NAMES[ch], files, stamp, written,
+        loading ? " (soon after a load)" : "");
+}
+
+void BodyShapeStart(const char* dataFolder)
+{
+    g_keptPath = std::string(dataFolder) + "\\body_shape.txt";
+    FILE* f = NULL;
+
+    if (fopen_s(&f, g_keptPath.c_str(), "r") == 0 && f)
+    {
+        char line[64];
+        int ch, slider, value;
+
+        while (fgets(line, sizeof(line), f))
+            if (sscanf_s(line, "%d %d %d", &ch, &slider, &value) == 3 && ch >= 0 && ch < CHARACTER_COUNT && slider >= 0 && slider < BODY_SLIDER_COUNT)
+                g_keptValue[ch][slider] = (int8_t)Clamp(value);
+
+        fclose(f);
+    }
+
+    int files = 0, written = 0;
+
+    // disable.txt "bodyfile": the original files back, Body Shape in memory
+    // only (as 9.1.28: it bobs in play), to compare.
+    static const int8_t NONE[BODY_SLIDER_COUNT] = {};
+    bool off = PartDisabled("bodyfile");
+
+    for (int ch = 0; ch < CHARACTER_COUNT; ++ch)
+    {
+        for (int print = 0; print < BODY_PRINT_COUNT; ++print)
+            g_stampKnown[ch][print][0] = true;
+
+        const int8_t* values = off ? NONE : g_keptValue[ch];
+        int stamp = NextStamp(ch, values), own = 0;
+        written += WriteCharacterFiles(ch, values, stamp, &own);
+        files += own;
+        memcpy(g_diskValue[ch], values, BODY_SLIDER_COUNT);
+        g_diskStamp[ch] = stamp;
+        g_diskKnown[ch] = own > 0 && !off;
+    }
+
+    if (off)
+        Log("body shape: disable.txt bodyfile - the original body files back, Body Shape in memory only");
+
+    Log("body shape: %d body file(s) baked as the game starts, %d of them changed", files, written);
+}
+
 static void Apply(int ch, DWORD now, bool rescan)
 {
     int8_t values[FACE_SLIDER_COUNT];
@@ -974,8 +1382,9 @@ static void Apply(int ch, DWORD now, bool rescan)
     CurrentPrints(ch, prints);
     int shapes = 0, moved = 0;
     bool wantFace = FaceAny(ch) || g_faceTouched[ch];
-    bool wantBody = BodyAny(ch) || g_bodyTouched[ch];
     int body = CurrentBody(ch);
+    bool wantBody = BodyAny(ch) || g_bodyTouched[ch] || BodyDiffers(ch, bodyValues, body);
+    KeepBodyValues();
 
     // The character's own copies (their mark); the stand-in of a research
     // build without the package has the game's own shapes.
@@ -1038,8 +1447,12 @@ static void Apply(int ch, DWORD now, bool rescan)
         Appearance worn;
         int away = -1;
 
+        // Only for the body they wear: at the barber the print is the copy's, which
+        // can read another body for a moment (a man's, while she is a woman), and
+        // the swap is on the character.
         if (wantBody && !bodies && body >= 0 && !StandIn(ch) && !g_bodySwapped[ch] &&
-            (int)(now - g_presentSince[ch] - SETTLE_MS) >= 0 && GameReadAppearance(ch, &worn) && worn.mesh[MESH_BODY] != MESH_NONE)
+            (int)(now - g_presentSince[ch] - SETTLE_MS) >= 0 && GameReadAppearance(ch, &worn) && worn.mesh[MESH_BODY] != MESH_NONE &&
+            BODY_OPTION_PRINT[ch][worn.mesh[MESH_BODY]] == body)
         {
             for (int option = 0; option < 255 && away < 0; ++option)
             {
@@ -1106,6 +1519,238 @@ void FaceResearchTest(int slider, int value, int print)
     if (written)
         GameResearchRebuild(CHAR_KLIFF);
 }
+
+// "bodyrule": how the game builds a body's bones from the records when it
+// rebuilds them. Every nude shape file has scale 1 and plain rows; the
+// game's body types are in the shape scale (+0x68), positions and rotations.
+// Before the sliders scale bones that have children or turn bones: does a
+// bone's scale pass to its children, and is a turn read from the rows or
+// from the rotation (x, y, z, w; the rows are its matrix transposed)?
+static const size_t RECORD_ROTATION = 0x4C;
+static const size_t RECORD_FIELDS = 0x80;       // matrix, scale, rotation, position, shape scale, inverse
+static const float RULE_SCALE = 1.4f;
+static const float RULE_TURN = 0.5236f;         // 30 degrees, about the bone's own z
+
+struct RuleBone
+{
+    const char* name;
+    uint32_t bone;
+    uint32_t children[5];
+};
+
+// The same in both skeletons (the left thigh has a glute bone more).
+static const RuleBone RULE_BONES[4] = {
+    { "left thigh", 0xD17D9109u, { 0xAB802677u, 0x5059592Au, 0xF0F857DDu, 0x22D6096Eu, 0xC5C78B07u } },
+    { "right thigh", 0xBC1D1337u, { 0x59314D02u, 0xC710E661u, 0x43FE9CB1u, 0x13CD7A95u, 0 } },
+    { "left upper arm", 0x9B5DF434u, { 0xB3288A4Bu, 0x908E4D5Cu, 0x53816873u, 0x796B2C68u, 0 } },
+    { "right upper arm", 0x24D97B45u, { 0xFEB5E19Bu, 0xA6AB7FEEu, 0x44C419CBu, 0x3DA3820Eu, 0 } },
+};
+
+struct RuleSaved
+{
+    uintptr_t record;
+    uint8_t fields[RECORD_FIELDS];
+};
+
+static std::vector<RuleSaved> g_ruleSaved;
+
+static void RuleLog(const char* what, uintptr_t r)
+{
+    const float* m = (const float*)r;
+    const float* f = (const float*)(r + RECORD_SCALE);
+    Log("bodyrule: %s %08X rows %.4f %.4f %.4f / %.4f %.4f %.4f / %.4f %.4f %.4f, at %.4f %.4f %.4f %.1f | scale %.4f %.4f %.4f, "
+        "rotation %.4f %.4f %.4f %.4f, position %.4f %.4f %.4f, shape %.4f %.4f %.4f, inverse %.4f %.4f %.4f",
+        what, *(const uint32_t*)(r + RECORD_HASH), m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10], m[12], m[13], m[14], m[15],
+        f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15]);
+}
+
+static bool RuleCopy(void* to, const void* from, size_t size)
+{
+    __try
+    {
+        memcpy(to, from, size);
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+
+static void RuleScale(uintptr_t r, float f)
+{
+    float* m = (float*)r;
+    float* s = (float*)(r + RECORD_SCALE);
+
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        for (int k = 0; k < 3; ++k)
+            m[axis * 4 + k] *= f;
+
+        s[axis] *= f;
+    }
+}
+
+// rec[bone][0] the bone's record, [1..5] its children's (0: none).
+static bool RuleApply(const uintptr_t rec[4][6])
+{
+    __try
+    {
+        for (int n = 0; n < 4; ++n)
+        {
+            RuleLog(RULE_BONES[n].name, rec[n][0]);
+
+            for (int k = 1; k < 6; ++k)
+                if (rec[n][k])
+                    RuleLog("  child", rec[n][k]);
+        }
+
+        // Left thigh: its scale alone. Right thigh: the same, its children's
+        // rows, scale and positions made smaller by as much.
+        RuleScale(rec[0][0], RULE_SCALE);
+        RuleScale(rec[1][0], RULE_SCALE);
+
+        for (int k = 1; k < 6; ++k)
+        {
+            if (!rec[1][k])
+                continue;
+
+            RuleScale(rec[1][k], 1.0f / RULE_SCALE);
+            float* m = (float*)(rec[1][k] + RECORD_MATRIX_POSITION);
+            float* p = (float*)(rec[1][k] + RECORD_POSITION);
+
+            for (int i = 0; i < 3; ++i)
+            {
+                m[i] /= RULE_SCALE;
+                p[i] = m[i];
+            }
+        }
+
+        float c = cosf(RULE_TURN), s = sinf(RULE_TURN);
+
+        // Left upper arm: its rows turned, the rotation left.
+        float* m = (float*)rec[2][0];
+        float x[3] = { m[0], m[1], m[2] }, y[3] = { m[4], m[5], m[6] };
+
+        for (int k = 0; k < 3; ++k)
+        {
+            m[k] = c * x[k] + s * y[k];
+            m[4 + k] = -s * x[k] + c * y[k];
+        }
+
+        // Right upper arm: its rotation turned (q times the turn about z), the rows left.
+        float* q = (float*)(rec[3][0] + RECORD_ROTATION);
+        float h = RULE_TURN / 2, sz = sinf(h), w = cosf(h);
+        float qx = q[0], qy = q[1], qz = q[2], qw = q[3];
+        q[0] = qx * w + qy * sz;
+        q[1] = qy * w - qx * sz;
+        q[2] = qz * w + qw * sz;
+        q[3] = qw * w - qz * sz;
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+
+static bool RuleWrite(const BodyBlock& b)
+{
+    std::unordered_map<uint32_t, uintptr_t> record;
+
+    for (size_t i = 0; i < b.hashes.size(); ++i)
+        record[b.hashes[i]] = b.base + i * RECORD;
+
+    uintptr_t rec[4][6] = {};
+
+    for (int n = 0; n < 4; ++n)
+    {
+        auto it = record.find(RULE_BONES[n].bone);
+
+        if (it == record.end())
+        {
+            Log("bodyrule: no %s in the shape", RULE_BONES[n].name);
+            return false;
+        }
+
+        rec[n][0] = it->second;
+
+        for (int k = 0; k < 5; ++k)
+        {
+            auto c = RULE_BONES[n].children[k] ? record.find(RULE_BONES[n].children[k]) : record.end();
+            rec[n][k + 1] = c != record.end() ? c->second : 0;
+        }
+    }
+
+    for (int n = 0; n < 4; ++n)
+    {
+        for (int k = 0; k < 6; ++k)
+        {
+            if (!rec[n][k])
+                continue;
+
+            RuleSaved s;
+            s.record = rec[n][k];
+
+            if (!RuleCopy(s.fields, (const void*)s.record, RECORD_FIELDS))
+                return false;
+
+            g_ruleSaved.push_back(s);
+        }
+    }
+
+    return RuleApply(rec);
+}
+
+static bool RuleRestore()
+{
+    for (size_t i = 0; i < g_ruleSaved.size(); ++i)
+        if (!RuleCopy((void*)g_ruleSaved[i].record, g_ruleSaved[i].fields, RECORD_FIELDS))
+            return false;
+
+    return true;
+}
+
+void BodyResearchRule(int ch, int on)
+{
+    int body = CurrentBody(ch);
+
+    if (body < 0)
+    {
+        Log("bodyrule: %S has no known body", CHARACTER_NAMES[ch]);
+        return;
+    }
+
+    int written = 0;
+
+    if (on)
+    {
+        if (!g_ruleSaved.empty())
+        {
+            Log("bodyrule: already written (bodyrule 0 first)");
+            return;
+        }
+
+        for (BodyBlock* b : BodyShapes(body, StandIn(ch) ? 0 : ch + 1, true))
+            written += RuleWrite(*b) ? 1 : 0;
+    }
+    else
+    {
+        written = RuleRestore() ? (int)g_ruleSaved.size() : 0;
+        g_ruleSaved.clear();
+    }
+
+    Log("bodyrule %d: %S, body print %d: %d written - rebuilding", on, CHARACTER_NAMES[ch], body, written);
+
+    if (!written)
+        return;
+
+    DWORD now = GetTickCount();
+    DWORD earliest = g_presentSince[ch] + SETTLE_MS;
+    g_refreshDue[ch] = (int)(earliest - now) > 0 ? earliest : now;
+    g_rebuildSeen[ch] = false;
+    InterlockedIncrement(&g_shapeWrites[ch]);
+}
 #endif
 
 LONG ShapeWrites(int ch)
@@ -1135,6 +1780,15 @@ void FacePoll()
 
         if (!g_presentSince[ch])
             g_presentSince[ch] = now;
+
+        KeepBodyFiles(ch, now);
+
+        // The spare of the head's kind made that head ahead of a reload, which
+        // runs on the game's thread (headspare.h).
+        Appearance own;
+
+        if (!StandIn(ch) && GameReadAppearance(ch, &own) && own.mesh[MESH_HEAD] != MESH_NONE)
+            HeadSpare(ch, own.mesh[MESH_HEAD], false);
 
         if (g_bodyBackAt[ch])
         {
@@ -1181,7 +1835,11 @@ void FacePoll()
         // Nothing to do for a character without sliders whose shape was never changed.
         bool changed = g_written[ch] != g_version[ch];
 
-        if (!changed && !FaceAny(ch) && !BodyAny(ch))
+        int8_t now8[BODY_SLIDER_COUNT];
+        memcpy(now8, g_bodyValue[ch], sizeof(now8));
+        bool bodyDiffers = BodyAny(ch) || BodyDiffers(ch, now8, CurrentBody(ch));
+
+        if (!changed && !FaceAny(ch) && !bodyDiffers)
             continue;
 
         if (g_nextSearch[ch] && (int)(now - g_nextSearch[ch]) < 0)
@@ -1191,7 +1849,7 @@ void FacePoll()
         int prints[2];
         CurrentPrints(ch, prints);
         bool otherHead = (FaceAny(ch) && (prints[0] != g_shownPrints[ch][0] || prints[1] != g_shownPrints[ch][1])) ||
-            (BodyAny(ch) && CurrentBody(ch) != g_shownBody[ch]);
+            (bodyDiffers && CurrentBody(ch) != g_shownBody[ch]);
 
         bool rescan = g_rescans[ch] && (int)(now - g_rescanAt[ch]) >= 0;
 

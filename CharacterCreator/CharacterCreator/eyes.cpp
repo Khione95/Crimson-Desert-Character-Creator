@@ -207,10 +207,33 @@ static bool IsColourMap(const char* value)
     return !normal && !material;
 }
 
-// Points every marked iris path of the tree at its character's colour, or
-// back at the game's texture (the mark undone, Unmark). The game
-// reads attribute values up to their terminating zero, so a static string of
-// any length can stand in.
+// The path in place, if it fits in the value's room: the game frees a tree's
+// values with its allocator (a value pointed at the plugin's own text crashed
+// a player's game, identity.cpp), so only its own text is written. The marked
+// paths have room to spare (tools/private_eyes.py pads them).
+static bool WriteInPlace(char* value, const char* path)
+{
+    size_t room = strlen(value), length = strlen(path);
+
+    if (length > room)
+        return false;
+
+    memcpy(value, path, length + 1);
+    return true;
+}
+
+// The game's texture back: the mark undone (Unmark), the padding after the
+// file's name cut off.
+static void Restore(char* value, int at)
+{
+    Unmark(value + sizeof(TEXTURE_FOLDER) - 1, at);
+
+    if (char* end = strstr(value, ".dds"))
+        end[4] = 0;
+}
+
+// Writes every marked iris path of the tree as its character's colour, or as
+// the game's texture.
 static int SwapIris(uintptr_t root, int counts[CHARACTER_COUNT])
 {
     static const int MAX_DEPTH = 64;
@@ -238,10 +261,8 @@ static int SwapIris(uintptr_t root, int counts[CHARACTER_COUNT])
 
                 int colour = g_chosen[owner];
 
-                if (colour > 0 && IsColourMap(value))
-                    *(const char**)(a + 0x08) = EYE_COLOURS[colour].texture;
-                else
-                    Unmark(value + sizeof(TEXTURE_FOLDER) - 1, at);
+                if (!(colour > 0 && IsColourMap(value) && WriteInPlace(value, EYE_COLOURS[colour].texture)))
+                    Restore(value, at);
 
                 ++counts[owner];
                 ++swapped;

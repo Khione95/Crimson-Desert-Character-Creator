@@ -19,3 +19,13 @@
 // sizes, count: the tables' sizes (parttable.txt in the data folder); none:
 // nothing can be told.
 bool PartTableIsOurs(const char* gameFolder, const char* dataFolder, const uint32_t* sizes, int count);
+
+// The game files the package replaces, against what the mod manager serves (DMM's
+// bin64\dmm\manifest.tsv): one log line for each that comes from another mod, or was
+// merged by DMM with another mod's, and what that costs. Once, as the plugin starts.
+void PackageFilesCheck();
+
+// Barber edition: whether the appearance rows the game will load are the package's
+// (its own rows after the game's, in the game's current form). False: the barber tabs
+// stay off - their sliders would write to rows that are not there.
+bool PackageBarberRowsOk();

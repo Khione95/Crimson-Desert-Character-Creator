@@ -45,6 +45,8 @@ TABLE = 'character/bin__/partprefabtable.pappt'
 # An iris texture path: character/texture/<name>.dds, the name cd_phm_00_eye_iris_...
 # or (since the 2026-10-30 update) phm_00_eye_iris_... / PHM_00_Eye_iris_...
 IRIS = re.compile(rb'character/texture/((?:cd_)?[A-Za-z]{3}_0\d_[Ee]ye_iris_[A-Za-z0-9_]*\.dds)')
+# Room for the longest colour's path (eyes.cpp EYE_COLOURS, 54 characters).
+IRIS_ROOM = 72
 PREFIXES = {'zk_': 'Kliff', 'zd_': 'Damiane', 'zo_': 'Oongka'}
 HEAD_LISTS = {'zk_': 'meshparam_example_kliff.xml', 'zd_': 'meshparam_example_damian.xml',
               'zo_': 'meshparam_example_oongka.xml'}
@@ -118,10 +120,12 @@ def build(out_dir, meshparam_dir, list_file, heads=None, menu=MENU, table_path=N
         if m not in models:
             models[m] = next(game_files.entries('^' + re.escape(m) + '$'))
         write(out_dir, model_copy_name(m, prefix), game_files.read(models[m]))
-        # The iris paths are marked with the character's prefix (same length):
-        # the plugin points them at the chosen colour, or back at the
-        # original texture - these copies need the plugin.
-        marked = IRIS.sub(lambda t: b'character/texture/' + names.copy_name(t.group(1).decode(), prefix).encode(),
+        # The iris paths are marked with the character's prefix (same length)
+        # and padded after the name: the plugin writes the chosen colour's
+        # path, or the original texture's, into the game's own text (a value
+        # pointed at the plugin's text crashed the game when freed) - these
+        # copies need the plugin.
+        marked = IRIS.sub(lambda t: (b'character/texture/' + names.copy_name(t.group(1).decode(), prefix).encode()).ljust(IRIS_ROOM, b'_'),
                           game_files.read(index[prop]))
         write(out_dir, model_copy_name(prop, prefix), marked)
 

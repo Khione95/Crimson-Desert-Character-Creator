@@ -52,6 +52,11 @@ struct MenuData
     std::map<std::string, std::wstring> uiIcons;    // none, gender0, race<gender><race>
     DecorationParam params[250];
 
+    // [character][setting]: the palette of the decoration file the character's
+    // base character file names, where it is not the params' (Damiane's
+    // decorationparam_player_phw.xml has the women's tattoo lists); -1: theirs.
+    int ownPalette[3][250];
+
     // Race and gender the character is built as (the package's base
     // character and skeleton). -1 if the data does not say.
     int loadedGender;

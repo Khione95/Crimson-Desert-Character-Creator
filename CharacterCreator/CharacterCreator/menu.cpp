@@ -4,11 +4,14 @@
 #include "eyes.h"
 #include "faceshape.h"
 #include "game.h"
+#include "headspare.h"
 #include "hotkeys.h"
 #include "identity.h"
 #include "log.h"
 #include "menu_data.h"
+#include "presets.h"
 #include "profile.h"
+#include "underwear.h"
 
 #include <stdio.h>
 #include <string>
@@ -28,6 +31,8 @@ enum PageKind
     PAGE_TYPE,      // pick a texture type such as a tattoo (target = decoration index)
     PAGE_SLIDERS,   // adjust one or more values (sliders[])
     PAGE_EYES,      // pick an eye colour (see eyes.h)
+    PAGE_PRESET_LOAD,   // put a preset slot's look on (see presets.h)
+    PAGE_PRESET_SAVE,   // the slot the look is kept in when the editor closes
 };
 
 struct Page
@@ -50,6 +55,8 @@ struct Tab
 
 // A slider that is not an appearance value: the height (see identity.h).
 static const int SLIDER_HEIGHT = -1;
+static const int SLIDER_HEAD_SIZE = -2;
+static const int SLIDER_UNDERWEAR = -3;
 
 // Face Shape sliders (faceshape.h): SLIDER_FACE - n is slider n of
 // faceshape_data.inc (tools/face_sliders.py, the same order and names).
@@ -81,7 +88,7 @@ static const Tab TABS[] =
         { L"Skin colour", PAGE_COLOR, 22 },
         // Brightness and subsurface (24, 25) are new in the 2026-10-30 update.
         { L"Skin look", PAGE_SLIDERS, 0, NULL, { 23, 24, 25 }, { L"Shine", L"Brightness", L"Subsurface" }, 3 } }, 3 },
-    { L"Height", { { L"Height", PAGE_SLIDERS, 0, NULL, { SLIDER_HEIGHT }, { L"Height" }, 1 } }, 1 },
+    { L"Height", { { L"Height", PAGE_SLIDERS, 0, NULL, { SLIDER_HEIGHT, SLIDER_HEAD_SIZE }, { L"Height", L"Head size" }, 2 } }, 1 },
     { L"Head", { { L"Head", PAGE_MESH, MESH_HEAD, L"Head" } }, 1 },
     { L"Face Details", { { L"Face details", PAGE_MESH, MESH_WHISKERS, L"Details" } }, 1 },
     { L"Face Shape", {
@@ -97,14 +104,15 @@ static const Tab TABS[] =
         { L"Brows and ears", PAGE_SLIDERS, 0, NULL, { FACE(21), FACE(22), FACE(23) },
             { L"Brow height", L"Brow depth", L"Ears out" }, 3 } }, 6 },
     { L"Body Shape", {
+        { L"Body", PAGE_SLIDERS, 0, NULL, { BODYSHAPE(19), BODYSHAPE(20) }, { L"Weight", L"Muscle" }, 2 },
         { L"Chest", PAGE_SLIDERS, 0, NULL, { BODYSHAPE(0), BODYSHAPE(1), BODYSHAPE(2), BODYSHAPE(3) },
             { L"Chest / bust size", L"Bust shape (women)", L"Bust sides (women)", L"Upper chest" }, 4 },
         { L"Arms", PAGE_SLIDERS, 0, NULL, { BODYSHAPE(4), BODYSHAPE(5), BODYSHAPE(13), BODYSHAPE(14), BODYSHAPE(15), BODYSHAPE(6) },
             { L"Shoulders", L"Upper arms", L"Biceps", L"Triceps", L"Forearms", L"Neck" }, 6 },
-        { L"Torso", PAGE_SLIDERS, 0, NULL, { BODYSHAPE(7), BODYSHAPE(8), BODYSHAPE(9), BODYSHAPE(10) },
-            { L"Waist", L"Belly", L"Hips", L"Glutes" }, 4 },
+        { L"Torso", PAGE_SLIDERS, 0, NULL, { BODYSHAPE(21), BODYSHAPE(7), BODYSHAPE(8), BODYSHAPE(9), BODYSHAPE(10) },
+            { L"Back", L"Waist", L"Belly", L"Hips", L"Glutes" }, 5 },
         { L"Legs", PAGE_SLIDERS, 0, NULL, { BODYSHAPE(11), BODYSHAPE(16), BODYSHAPE(17), BODYSHAPE(18), BODYSHAPE(12) },
-            { L"Thighs", L"Quads", L"Outer thighs", L"Inner thighs", L"Calves" }, 5 } }, 4 },
+            { L"Thighs", L"Quads", L"Outer thighs", L"Inner thighs", L"Calves" }, 5 } }, 5 },
     { L"Hair", {
         { L"Hair", PAGE_MESH, MESH_HAIR, L"Hair" },
         { L"Hair colour", PAGE_COLOR, 6 },
@@ -219,11 +227,14 @@ static const Tab TABS[] =
         { L"Contour colour", PAGE_COLOR, 146 },
         { L"Face makeup strength", PAGE_SLIDERS, 0, NULL, { 148, 142, 145 },
             { L"Blush", L"Highlighter", L"Contour" }, 3 } }, 7 },
+    { L"Underwear", { { L"Underwear", PAGE_SLIDERS, 0, NULL, { SLIDER_UNDERWEAR }, { L"Hide underwear" }, 1 } }, 1 },
+    // Last: left out with PRESETS_ON off.
+    { L"Presets", { { L"Load", PAGE_PRESET_LOAD }, { L"Save to", PAGE_PRESET_SAVE } }, 2 },
 };
 
 static const int MAKEUP_FIRST = 141, MAKEUP_LAST = 183;
 
-static const int TAB_COUNT = sizeof(TABS) / sizeof(TABS[0]);
+static const int TAB_COUNT = sizeof(TABS) / sizeof(TABS[0]) - (PRESETS_ON ? 0 : 1);
 static const int GRID_COLUMNS = 3;
 static const int TAB_ROWS = 4;
 
@@ -271,9 +282,10 @@ static Appearance g_view = {};     // what the menu shows as current
 static Appearance g_openDesired;
 static AppearanceMask g_openMask;
 static Appearance g_openActual;
+static bool g_openPartsKnown, g_openValuesKnown;   // the game had the character (and their values)
 static AppearanceMask g_touched;
-static int g_openGender, g_openRace, g_openEyes, g_openHeight;
-static bool g_openFemaleMoves;
+static int g_openGender, g_openRace, g_openEyes, g_openHeight, g_openHeadSize;
+static bool g_openFemaleMoves, g_openHideUnderwear;
 static int g_openDetails;
 static const int FACE_OPEN_MAX = 64;
 static int g_openFace[FACE_OPEN_MAX];
@@ -283,6 +295,26 @@ static int g_openBody[FACE_OPEN_MAX];
 static const DWORD RESTART_NOTICE_MS = 6000;
 static std::wstring g_restartNotice;
 static DWORD g_restartNoticeAt = 0;
+
+// G: the headgear off, then all armor, then everything on again, on the
+// character while the editor is open (underwear.h); back on as it closes.
+static int g_armorStep = 0;
+
+// A game version the plugin does not know: the editor only shows a notice,
+// and only the keys that close it do anything.
+static bool g_unsupported = false;
+
+// Presets, since the editor was opened: the Load page puts a slot on once the
+// selection rests on it (a whole look rebuilds head and body); Save to is
+// acted on when the editor closes with the changes kept.
+static const DWORD PRESET_REST_MS = 700;
+static int g_presetLoad, g_presetLoaded;  // the slot chosen; the one put on (0: none)
+static DWORD g_presetLoadAt;
+static bool g_presetPut;                  // a slot was put on: g_presetBefore is the look before
+static Appearance g_presetBefore;
+static int g_presetSave;
+static bool g_presetFilled[PRESET_SLOTS + 1];
+static DWORD g_presetFilledAt;
 
 // ---------------------------------------------------------------------------
 // Gender and race (see identity.h)
@@ -364,7 +396,7 @@ static std::string EyesOf(int ch, int head)
     return std::string();
 }
 
-static int ChooseAwayHead(int ch, int current)
+static int OtherHead(int ch, int current)
 {
     uint32_t loaded = GameMeshOptionCount(ch, MESH_HEAD);
     std::string currentEyes = EyesOf(ch, current);
@@ -448,7 +480,16 @@ int MenuFittingOptions(int ch, int slot, uint8_t* out, int room)
 
 int MenuAwayHead(int ch, int head)
 {
-    return ChooseAwayHead(ch, head);
+    int spare = HeadSpare(ch, head, true);
+    return spare >= 0 ? spare : OtherHead(ch, head);
+}
+
+// The game's head chooser (on its thread) and the editor's reload: only a
+// spare already made the head (faceshape.cpp makes it ahead), no file written.
+static int ChooseAwayHead(int ch, int current)
+{
+    int spare = HeadSpareReady(ch, current);
+    return spare >= 0 ? spare : OtherHead(ch, current);
 }
 
 static void ReloadHead()
@@ -461,13 +502,13 @@ static void ReloadHead()
 // ---------------------------------------------------------------------------
 
 // The game does not treat 255 as "none" in a slot that has options: it falls
-// back to option 0 (a beard). "No beard" is the women's eyebrow entry the
-// mod's lists have in the beard slot (a model without a prefab, which shows
-// nothing there); the game crashed on options without meshes.
-// Since the 2026-10-30 update the women's eyebrow is a part (it showed on the
-// face): a men's eyebrow model without a part stands in (tools/names.py).
-static const char* const NO_BEARD_MESH = "phm_00_eyebrow_00_0004";
-static const char* const NO_BEARD_MESH_OLD = "cd_phw_00_eyebrow_00_0001";
+// back to option 0 (a beard). "No beard" is the "none" entry the mod's lists
+// have in the beard slot: the game's empty part, which shows nothing (the
+// game crashed on options without meshes). It was a model without a part, the
+// women's eyebrow, then a men's eyebrow model; DMM 4.6.4 refuses a list naming
+// what no part table has (tools/names.py).
+static const char* const NO_BEARD_MESH = "cd_phm_00_bag_belt_empty";
+static const char* const NO_BEARD_MESH_OLD = "phm_00_eyebrow_00_0004";
 
 static int NoneOption(int ch, int slot)
 {
@@ -508,6 +549,29 @@ static std::wstring UiIcon(const char* key)
 {
     auto it = g_data.uiIcons.find(key);
     return it == g_data.uiIcons.end() ? L"" : it->second;
+}
+
+// The palette of a setting for the editor's character, -1 if none.
+static int PaletteOf(int index)
+{
+    const DecorationParam& p = g_data.params[index];
+    int own = g_data.ownPalette[g_char][index];
+    return !p.known ? -1 : own >= 0 ? own : p.palette;
+}
+
+// Which preset slots hold a look: looked at again now and then (another
+// race or gender chosen, a slot saved).
+static void SeePresetSlots()
+{
+    DWORD now = GetTickCount();
+
+    if (g_presetFilledAt && now - g_presetFilledAt < 1000)
+        return;
+
+    g_presetFilledAt = now | 1;
+
+    for (int slot = 1; slot <= PRESET_SLOTS; ++slot)
+        g_presetFilled[slot] = PresetFilled(g_char, slot);
 }
 
 static void BuildItems(const Page& page, std::vector<Item>* items, int* selected)
@@ -586,7 +650,7 @@ static void BuildItems(const Page& page, std::vector<Item>* items, int* selected
     case PAGE_COLOR:
     {
         const DecorationParam& p = g_data.params[page.target];
-        int palette = p.known ? p.palette : -1;
+        int palette = PaletteOf(page.target);
 
         if (palette < 0 || palette > 255)
             break;
@@ -610,7 +674,8 @@ static void BuildItems(const Page& page, std::vector<Item>* items, int* selected
     case PAGE_TYPE:
     {
         const DecorationParam& p = g_data.params[page.target];
-        int count = p.known && p.palette >= 0 && p.palette < 256 ? g_data.textureCounts[p.palette] : 0;
+        int palette = PaletteOf(page.target);
+        int count = palette >= 0 && palette < 256 ? g_data.textureCounts[palette] : 0;
 
         if (count <= 0)
             count = p.known ? p.max + 1 : 1;
@@ -622,14 +687,28 @@ static void BuildItems(const Page& page, std::vector<Item>* items, int* selected
             else
                 swprintf_s(label, L"%s %d", page.itemWord, i);
 
-            bool haveIcons = p.known && p.palette >= 0 && p.palette < 256 && i < (int)g_data.textureIcons[p.palette].size();
-            std::wstring icon = haveIcons ? g_data.textureIcons[p.palette][i] : L"";
+            bool haveIcons = palette >= 0 && palette < 256 && i < (int)g_data.textureIcons[palette].size();
+            std::wstring icon = haveIcons ? g_data.textureIcons[palette][i] : L"";
             items->push_back({ label, i == 0 && icon.empty() ? UiIcon("none") : icon, i });
         }
 
         *selected = g_view.decoration[page.target];
         break;
     }
+
+    case PAGE_PRESET_LOAD:
+    case PAGE_PRESET_SAVE:
+        SeePresetSlots();
+        items->push_back({ L"None", UiIcon("none"), 0 });
+
+        for (int slot = 1; slot <= PRESET_SLOTS; ++slot)
+        {
+            swprintf_s(label, g_presetFilled[slot] ? L"Slot %d" : L"Slot %d (empty)", slot);
+            items->push_back({ label, L"", slot });
+        }
+
+        *selected = page.kind == PAGE_PRESET_LOAD ? g_presetLoad : g_presetSave;
+        break;
 
     case PAGE_EYES:
         for (int i = 0; i < EYE_COLOUR_COUNT; ++i)
@@ -773,9 +852,146 @@ static void Choose(const Page& page, const Item& item)
         }
         break;
 
+    case PAGE_PRESET_LOAD:
+        g_presetLoad = item.value;
+        g_presetLoadAt = GetTickCount();
+        break;
+
+    case PAGE_PRESET_SAVE:
+        g_presetSave = item.value;
+        break;
+
     case PAGE_SLIDERS:
         break;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Presets (presets.h)
+// ---------------------------------------------------------------------------
+
+// The editor's look as a preset keeps it: the plugin's own values in the
+// Barber edition's rows (game.h), so a slot is the same in both editions.
+static void PresetLookOf(Appearance* look)
+{
+    *look = g_view;
+
+    for (int i = BARBER_SHAPE_ROW; i < DECORATION_COUNT; ++i)
+        look->decoration[i] = 0;
+
+    for (int i = 0; i < FaceSliderCount() && i < BARBER_FACE_ROWS; ++i)
+        look->decoration[BARBER_SHAPE_ROW + i] = BarberShapeRow(FaceValue(g_char, i));
+
+    for (int i = 0; i < BodySliderCount() && i < BARBER_BODY_ROWS + BARBER_BODY_MORE_ROWS; ++i)
+        look->decoration[BarberBodyRow(i)] = BarberShapeRow(BodyValue(g_char, i));
+
+    int eyes = EyesChosen(g_char), details = ProfileDetails(g_char);
+    look->decoration[BARBER_EYE_ROW] = (uint8_t)(eyes >= 0 && eyes < EYE_COLOUR_COUNT ? eyes : 255);
+    look->decoration[BARBER_HEIGHT_ROW] = BarberSizeRow(IdentityHeight(g_char));
+    look->decoration[BARBER_HEAD_SIZE_ROW] = BarberSizeRow(IdentityHeadSize(g_char));
+    look->decoration[BARBER_UNDERWEAR_ROW] = IdentityHideUnderwear(g_char) ? 1 : 0;
+    look->decoration[BARBER_DETAILS_ROW] = (uint8_t)(details >= 0 ? details + 1 : 0);
+    look->decoration[BARBER_DETAILS_HEAD_ROW] = (uint8_t)(details >= 0 ? g_view.mesh[MESH_HEAD] + 1 : 0);
+}
+
+// A whole look on the editor's character, as its pages put each part on (Esc
+// takes it back with the rest).
+static void PutLook(const Appearance& look, const AppearanceMask& mask)
+{
+    static const int SLOTS[] = { MESH_BODY, MESH_HEAD, MESH_HAIR, MESH_BEARD, MESH_WHISKERS };
+
+    for (int slot : SLOTS)
+    {
+        int option = look.mesh[slot];
+
+        // "None" in the beard slot is the lists' empty part; slot 5 follows the head.
+        if (option == MESH_NONE && slot == MESH_BEARD)
+            option = NoneOption(g_char, MESH_BEARD);
+        else if (option == MESH_NONE && slot == MESH_WHISKERS)
+            option = HeadInSlot5(g_char, g_view.mesh[MESH_HEAD]);
+
+        if (mask.mesh[slot] && option >= 0 && option != MESH_NONE && option != g_view.mesh[slot])
+            SetMesh(slot, option);
+    }
+
+    for (int i = 0; i < BARBER_SHAPE_ROW; ++i)
+        if (mask.decoration[i] && look.decoration[i] != g_view.decoration[i])
+            SetValue(i, look.decoration[i]);
+
+    // Shape rows of a look from before them (game.h) stay as they are.
+    bool unset = GameBarberShapesUnset(look);
+    int laterZero = 0;
+
+    for (int i = 0; i < BARBER_BODY_MORE_ROWS; ++i)
+        laterZero += look.decoration[BARBER_BODY_MORE_ROW + i] == 0;
+
+    for (int i = 0; !unset && i < FaceSliderCount() && i < BARBER_FACE_ROWS; ++i)
+    {
+        int row = BARBER_SHAPE_ROW + i, shape = BarberRowShape(look.decoration[row]);
+
+        if (mask.decoration[row] && shape != FaceValue(g_char, i))
+            FaceSetValue(g_char, i, shape);
+    }
+
+    for (int i = 0; i < BodySliderCount() && i < BARBER_BODY_ROWS + BARBER_BODY_MORE_ROWS; ++i)
+    {
+        int row = BarberBodyRow(i), shape = BarberRowShape(look.decoration[row]);
+
+        if (mask.decoration[row] && !(i < BARBER_BODY_ROWS ? unset : laterZero == BARBER_BODY_MORE_ROWS) && shape != BodyValue(g_char, i))
+            BodySetValue(g_char, i, shape);
+    }
+
+    if (mask.decoration[BARBER_HEIGHT_ROW] && look.decoration[BARBER_HEIGHT_ROW])
+    {
+        int height = BarberRowSize(look.decoration[BARBER_HEIGHT_ROW]);
+        IdentityChooseHeight(g_char, height < HEIGHT_MIN ? HEIGHT_MIN : height > HEIGHT_MAX ? HEIGHT_MAX : height);
+    }
+
+    if (mask.decoration[BARBER_HEAD_SIZE_ROW] && look.decoration[BARBER_HEAD_SIZE_ROW])
+    {
+        int size = BarberRowSize(look.decoration[BARBER_HEAD_SIZE_ROW]);
+        IdentityChooseHeadSize(g_char, size < HEAD_SIZE_MIN ? HEAD_SIZE_MIN : size > HEAD_SIZE_MAX ? HEAD_SIZE_MAX : size);
+    }
+
+    if (mask.decoration[BARBER_UNDERWEAR_ROW])
+        IdentityChooseHideUnderwear(g_char, look.decoration[BARBER_UNDERWEAR_ROW] == 1);
+
+    if (mask.decoration[BARBER_DETAILS_ROW])
+        ProfileSetDetails(g_char, look.decoration[BARBER_DETAILS_ROW] - 1);
+
+    // Last: the head is reloaded as it is now.
+    int eyes = look.decoration[BARBER_EYE_ROW];
+
+    if (mask.decoration[BARBER_EYE_ROW] && eyes < EYE_COLOUR_COUNT && eyes != EyesChosen(g_char))
+    {
+        EyesChoose(g_char, eyes);
+        ReloadHead();
+    }
+}
+
+// A slot's look on, or (none, an empty slot) the look from before the first.
+static void LoadPreset(int slot)
+{
+    Appearance look;
+    AppearanceMask mask;
+
+    if (slot >= 1 && PresetLoad(g_char, slot, &look, &mask))
+    {
+        if (!g_presetPut)
+            PresetLookOf(&g_presetBefore);
+
+        g_presetPut = true;
+        PutLook(look, mask);
+    }
+    else if (g_presetPut)
+    {
+        PresetParts(&mask);
+        PutLook(g_presetBefore, mask);
+        g_presetPut = false;
+        Log("presets: %S's look from before the presets back", CHARACTER_NAMES[g_char]);
+    }
+
+    g_presetLoaded = slot;
 }
 
 // ---------------------------------------------------------------------------
@@ -809,7 +1025,10 @@ static void Open(int ch)
     GameGetDesired(g_char, &g_openDesired, &g_openMask);
 
     // A character the game does not have right now shows their saved look.
-    if (!GameReadAppearance(g_char, &g_openActual))
+    g_openPartsKnown = GameReadAppearance(g_char, &g_openActual);
+    g_openValuesKnown = g_openPartsKnown && GameCharacterHasValues(g_char);
+
+    if (!g_openPartsKnown)
         g_openActual = g_openDesired;
 
     // Show the game's current look, with chosen values that may still be on
@@ -830,6 +1049,8 @@ static void Open(int ch)
     g_openRace = g_race;
     g_openEyes = EyesChosen(g_char);
     g_openHeight = IdentityHeight(g_char);
+    g_openHeadSize = IdentityHeadSize(g_char);
+    g_openHideUnderwear = IdentityHideUnderwear(g_char);
     g_openFemaleMoves = IdentityFemaleMoves(g_char);
     g_openDetails = ProfileDetails(g_char);
 
@@ -838,6 +1059,12 @@ static void Open(int ch)
 
     for (int i = 0; i < BodySliderCount() && i < FACE_OPEN_MAX; ++i)
         g_openBody[i] = BodyValue(g_char, i);
+
+    g_presetLoad = g_presetLoaded = g_presetSave = 0;
+    g_presetPut = false;
+    g_presetFilledAt = 0;
+    g_armorStep = 0;
+    ArmorSetStep(g_char, 0);
 
     g_scrollRow = 0;
     g_sliderRow = 0;
@@ -867,17 +1094,34 @@ static std::wstring RestartNeeded(int ch)
     if (IdentityHeight(ch) != IdentityLoadedHeight(ch))
         what += std::wstring(what.empty() ? L"" : L", ") + L"height";
 
+    if (IdentityHeadSize(ch) != IdentityLoadedHeadSize(ch))
+        what += std::wstring(what.empty() ? L"" : L", ") + L"head size";
+
     return what;
 }
 
 static void Keep()
 {
+    // A Load slot chosen a moment ago is kept too.
+    if (g_presetLoad != g_presetLoaded)
+        LoadPreset(g_presetLoad);
+
+    if (g_presetSave)
+    {
+        Appearance look;
+        PresetLookOf(&look);
+        PresetSave(g_char, g_presetSave, look);
+        g_presetSave = 0;
+    }
+
     OverlaySetVisible(false);
     CameraMenuClosed();
+    ArmorSetStep(g_char, 0);
     ProfileSaveIfChanged();
     Log("menu: %S changes kept", CHARACTER_NAMES[g_char]);
 
-    std::wstring what = RestartNeeded(g_char);
+    // Not over the unsupported notice, which would then stay drawn.
+    std::wstring what = g_unsupported ? std::wstring() : RestartNeeded(g_char);
 
     if (!what.empty())
     {
@@ -894,10 +1138,12 @@ static void Cancel()
     Appearance values = g_openDesired;
     AppearanceMask mask = g_openMask;
 
-    // Values first changed in this session go back to what the game had.
+    // Values first changed in this session go back to what the game had. For a
+    // character the game did not have then (or gave no values yet) they are
+    // left out, as they were: what it had is not known (it was 0 for them all).
     for (int i = 0; i < DECORATION_COUNT; ++i)
     {
-        if (g_touched.decoration[i] && !mask.decoration[i])
+        if (g_touched.decoration[i] && !mask.decoration[i] && g_openValuesKnown)
         {
             values.decoration[i] = g_openActual.decoration[i];
             mask.decoration[i] = true;
@@ -906,7 +1152,7 @@ static void Cancel()
 
     for (int i = 0; i < MESH_SLOT_COUNT; ++i)
     {
-        if (g_touched.mesh[i] && !mask.mesh[i])
+        if (g_touched.mesh[i] && !mask.mesh[i] && g_openPartsKnown)
         {
             values.mesh[i] = g_openActual.mesh[i];
             mask.mesh[i] = true;
@@ -918,6 +1164,9 @@ static void Cancel()
     g_race = g_openRace;
     IdentityChoose(g_char, g_gender, g_race);
     IdentityChooseHeight(g_char, g_openHeight);
+    IdentityChooseHeadSize(g_char, g_openHeadSize);
+
+    IdentityChooseHideUnderwear(g_char, g_openHideUnderwear);
     IdentityChooseFemaleMoves(g_char, g_openFemaleMoves);
     ProfileSetDetails(g_char, g_openDetails);
 
@@ -944,9 +1193,24 @@ static void Cancel()
     else if (makeupTouched)
         GameRequestRebuild(g_char);
 
+    // Nothing of the Presets pages is acted on.
+    g_presetLoad = g_presetLoaded;
+    g_presetSave = 0;
+
     OverlaySetVisible(false);
     CameraMenuClosed();
+    ArmorSetStep(g_char, 0);
     Log("menu: %S changes cancelled", CHARACTER_NAMES[g_char]);
+}
+
+void MenuCloseKeeping()
+{
+    AcquireSRWLockExclusive(&g_lock);
+
+    if (OverlayVisible())
+        Keep();
+
+    ReleaseSRWLockExclusive(&g_lock);
 }
 
 void MenuToggle(int ch)
@@ -991,6 +1255,20 @@ static int FindOption(int ch, int slot, const std::string& mesh)
     return -1;
 }
 
+std::string MenuMeshName(int ch, int slot, int option)
+{
+    for (const MeshOption& m : g_data.meshes)
+        if (ch >= 0 && ch < CHARACTER_COUNT && m.slot == slot && m.index[ch] == option)
+            return m.mesh;
+
+    return std::string();
+}
+
+int MenuMeshOption(int ch, int slot, const std::string& mesh)
+{
+    return ch >= 0 && ch < CHARACTER_COUNT ? FindOption(ch, slot, mesh) : -1;
+}
+
 static int FirstFitting(int ch, int slot, int gender, int race)
 {
     uint32_t loaded = GameMeshOptionCount(ch, slot);
@@ -1002,10 +1280,150 @@ static int FirstFitting(int ch, int slot, int gender, int race)
     return -1;
 }
 
+// A head changed before the game built the character (MenuFitBeforeBuild): the Face
+// Shape of the head before it is reset here, on the plugin's own thread.
+static volatile LONG g_headFittedBeforeBuild[CHARACTER_COUNT];
+
+unsigned MenuFitBeforeBuild(int ch, Appearance* look, const uint32_t* counts)
+{
+    int gender, race;
+
+    if (!g_dataLoaded || ch < 0 || ch >= CHARACTER_COUNT || !IdentityLoaded(ch, &gender, &race))
+        return 0;
+
+    // As FitCharacter: what the player chose counts, not what the save holds.
+    Appearance desired;
+    AppearanceMask mask;
+    GameGetDesired(ch, &desired, &mask);
+    Appearance view = *look;
+
+    for (int s = 0; s < MESH_SLOT_COUNT; ++s)
+        if (mask.mesh[s])
+            view.mesh[s] = desired.mesh[s];
+
+    int nativeGender, nativeRace;
+    IdentityNative(ch, &nativeGender, &nativeRace);
+    bool themselves = gender == nativeGender && race == nativeRace && g_data.own[ch].known;
+    const BaseCharacter& base = themselves ? g_data.own[ch] : g_data.bases[gender][race];
+    static const std::string none;
+    const std::string* baseMesh[5] = { &base.body, &base.head, &base.hair, &none, &base.head };
+    const int slots[5] = { MESH_BODY, MESH_HEAD, MESH_HAIR, MESH_BEARD, MESH_WHISKERS };
+    unsigned changed = 0;
+
+    // An option the loaded list has, put into the look.
+    auto set = [&](int slot, int option)
+    {
+        if (option < 0 || option == MESH_NONE || (uint32_t)option >= counts[slot] || option == look->mesh[slot])
+            return;
+
+        look->mesh[slot] = (uint8_t)option;
+        view.mesh[slot] = (uint8_t)option;
+        changed |= 1u << slot;
+    };
+
+    auto optionOf = [&](int slot, int value) -> const MeshOption*
+    {
+        const MeshOption* found = NULL;
+
+        for (const MeshOption& m : g_data.meshes)
+            if (m.slot == slot && m.index[ch] == value)
+                found = &m;
+
+        return found;
+    };
+
+    for (int i = 0; i < 5; ++i)
+    {
+        int slot = slots[i];
+        const MeshOption* current = optionOf(slot, view.mesh[slot]);
+
+        if (slot == MESH_WHISKERS)
+        {
+            // Slot 5 holds heads; it follows the head. Left alone when it holds a head
+            // of the character's gender (the head's own, or Face Details); filled when
+            // empty, and put right when it holds a head of the other gender.
+            if (view.mesh[MESH_WHISKERS] != MESH_NONE && current && OptionFitsFor(*current, gender, race))
+                continue;
+
+            int wanted = -1;
+
+#if CC_BARBER
+            int kept = look->decoration[BARBER_DETAILS_ROW] - 1, keptHead = look->decoration[BARBER_DETAILS_HEAD_ROW] - 1;
+            const MeshOption* keptOption = kept >= 0 && keptHead == view.mesh[MESH_HEAD] ? optionOf(MESH_WHISKERS, kept) : NULL;
+
+            if (keptOption && OptionFitsFor(*keptOption, gender, race))
+                wanted = kept;
+#else
+            int details = ProfileDetails(ch);
+            const MeshOption* detailsOption = details >= 0 ? optionOf(MESH_WHISKERS, details) : NULL;
+
+            if (detailsOption && OptionFitsFor(*detailsOption, gender, race))
+                wanted = details;
+#endif
+
+            if (wanted < 0)
+                wanted = HeadInSlot5(ch, view.mesh[MESH_HEAD]);
+
+            set(MESH_WHISKERS, wanted);
+            continue;
+        }
+
+        // A woman's beard slot at "none" shows option 0, a beard.
+        if (slot == MESH_BEARD && gender == GENDER_FEMALE && view.mesh[MESH_BEARD] == MESH_NONE)
+        {
+            set(MESH_BEARD, NoneOption(ch, MESH_BEARD));
+            continue;
+        }
+
+        if (!current || current->mesh == "-" || current->mesh == NO_BEARD_MESH || current->mesh == NO_BEARD_MESH_OLD)
+            continue;
+
+        // Women start without a beard: one from the save is removed, one chosen stays.
+        bool unwantedBeard = slot == MESH_BEARD && gender == GENDER_FEMALE && !mask.mesh[MESH_BEARD];
+
+        if (OptionFitsFor(*current, gender, race) && !unwantedBeard)
+        {
+            // The player's choice, not in the list yet: put in with the rest (not into a
+            // slot the save left empty: the game fills that one from the character's file).
+            if (mask.mesh[slot] && slot != MESH_BEARD && look->mesh[slot] != MESH_NONE)
+                set(slot, view.mesh[slot]);
+
+            continue;
+        }
+
+        int replacement = slot == MESH_BEARD ? NoneOption(ch, MESH_BEARD) : FindOption(ch, slot, *baseMesh[i]);
+
+        if (replacement < 0 || (uint32_t)replacement >= counts[slot])
+        {
+            replacement = -1;
+
+            for (const MeshOption& m : g_data.meshes)
+                if (m.slot == slot && m.shown && OptionFitsFor(m, gender, race) && (uint32_t)m.index[ch] < counts[slot])
+                {
+                    replacement = m.index[ch];
+                    break;
+                }
+        }
+
+        bool head = slot == MESH_HEAD && replacement >= 0 && replacement != look->mesh[slot];
+        set(slot, replacement);
+
+        if (head && (changed & (1u << MESH_HEAD)))
+            InterlockedExchange(&g_headFittedBeforeBuild[ch], 1);
+    }
+
+    return changed;
+}
+
 static void FitCharacter(int ch)
 {
     int gender, race;
     Appearance look;
+
+    // A head fitted before the game built the character: its Face Shape starts anew, as
+    // when the head is replaced below.
+    if (InterlockedExchange(&g_headFittedBeforeBuild[ch], 0))
+        FaceResetAll(ch);
 
     if (!IdentityLoaded(ch, &gender, &race) || GameHeadRebuilding(ch) || !GameReadAppearance(ch, &look))
         return;
@@ -1049,10 +1467,55 @@ static void FitCharacter(int ch)
         {
             int wanted = -1, details = ProfileDetails(ch);
 
-            // The barber sets slot 5 with the head, then Face Details may change it:
-            // only an empty one is filled here.
-            if (CC_BARBER && look.mesh[MESH_WHISKERS] != MESH_NONE)
+#if CC_BARBER
+            // The barber sets slot 5 with the head, then Face Details may change
+            // it. The game hands it back empty after a load: Face Details kept in
+            // the save's rows (game.h) for this head, and fitting the gender, go
+            // back; otherwise only an empty slot is filled (the head's own).
+            int kept = look.decoration[BARBER_DETAILS_ROW] - 1, keptHead = look.decoration[BARBER_DETAILS_HEAD_ROW] - 1;
+            bool keep = false;
+
+            // What the character has, each time it changes (Face Details reports).
+            static int s_seen[CHARACTER_COUNT][3] = { { -2, -2, -2 }, { -2, -2, -2 }, { -2, -2, -2 } };
+            int seen[3] = { look.mesh[MESH_HEAD], look.mesh[MESH_WHISKERS], kept * 1000 + keptHead };
+
+            if (memcmp(seen, s_seen[ch], sizeof(seen)) != 0)
+            {
+                memcpy(s_seen[ch], seen, sizeof(seen));
+                Log("menu: %S's face details %d on head %d (kept in the save: %d on head %d)", CHARACTER_NAMES[ch], look.mesh[MESH_WHISKERS],
+                    look.mesh[MESH_HEAD], kept, keptHead);
+            }
+
+            if (kept >= 0 && keptHead == look.mesh[MESH_HEAD])
+                for (const MeshOption& d : g_data.meshes)
+                    keep = keep || (d.slot == MESH_WHISKERS && d.index[ch] == kept && OptionFitsFor(d, gender, race));
+
+            if (keep)
+            {
+                if (look.mesh[MESH_WHISKERS] != kept && !(desiredMask.mesh[MESH_WHISKERS] && desired.mesh[MESH_WHISKERS] == kept))
+                {
+                    Log("menu: %S's face details (%d) back from the save", CHARACTER_NAMES[ch], kept);
+                    GameSetMesh(ch, MESH_WHISKERS, (uint8_t)kept);
+                }
+
                 continue;
+            }
+
+            // A filled slot stays, unless it holds a head of the other gender: the
+            // details of the head worn before a gender change (a man's features on
+            // a woman's head). That one goes back to the head's own.
+            if (look.mesh[MESH_WHISKERS] != MESH_NONE)
+            {
+                bool fits = true;
+
+                for (const MeshOption& d : g_data.meshes)
+                    if (d.slot == MESH_WHISKERS && d.index[ch] == look.mesh[MESH_WHISKERS])
+                        fits = OptionFitsFor(d, gender, race);
+
+                if (fits)
+                    continue;
+            }
+#endif
 
             if (details >= 0)
             {
@@ -1122,6 +1585,10 @@ static void FitCharacter(int ch)
             Log("menu: %S's %s option %d does not fit, using %d", CHARACTER_NAMES[ch], NAMES[slot], look.mesh[slot], replacement);
             GameSetMesh(ch, slot, (uint8_t)replacement);
 
+            // What follows in this pass (slot 5, the head's own face details) goes
+            // by the new option: by the old head, a woman got the man's features.
+            look.mesh[slot] = (uint8_t)replacement;
+
             if (slot == MESH_HEAD)
                 FaceResetAll(ch);
 
@@ -1136,7 +1603,20 @@ void MenuPoll()
     static DWORD last = 0;
     DWORD now = GetTickCount();
 
-    if (!g_dataLoaded || now - last < 500)
+    if (!g_dataLoaded)
+        return;
+
+    if (g_presetLoad != g_presetLoaded)
+    {
+        AcquireSRWLockExclusive(&g_lock);
+
+        if (OverlayVisible() && g_presetLoad != g_presetLoaded && GetTickCount() - g_presetLoadAt >= PRESET_REST_MS)
+            LoadPreset(g_presetLoad);
+
+        ReleaseSRWLockExclusive(&g_lock);
+    }
+
+    if (now - last < 500)
         return;
 
     last = now;
@@ -1184,6 +1664,21 @@ static void AdjustSlider(int delta)
     {
         int height = IdentityHeight(g_char) + delta;
         IdentityChooseHeight(g_char, height < HEIGHT_MIN ? HEIGHT_MIN : height > HEIGHT_MAX ? HEIGHT_MAX : height);
+        return;
+    }
+
+    if (index == SLIDER_HEAD_SIZE)
+    {
+        int size = IdentityHeadSize(g_char) + delta;
+        IdentityChooseHeadSize(g_char, size < HEAD_SIZE_MIN ? HEAD_SIZE_MIN : size > HEAD_SIZE_MAX ? HEAD_SIZE_MAX : size);
+        return;
+    }
+
+    if (index == SLIDER_UNDERWEAR)
+    {
+        if (delta)
+            IdentityChooseHideUnderwear(g_char, delta > 0);
+
         return;
     }
 
@@ -1249,6 +1744,9 @@ static void ResetAll()
         BodySetValue(g_char, i, 0);
 
     IdentityChooseHeight(g_char, 0);
+    IdentityChooseHeadSize(g_char, 0);
+
+    IdentityChooseHideUnderwear(g_char, false);
 
     if (EyesChosen(g_char) != 0)
     {
@@ -1266,6 +1764,14 @@ void MenuKey(int vk)
     bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
     const Page& page = CurrentPage();
     bool sliders = page.kind == PAGE_SLIDERS;
+
+    // Over the unsupported notice the pages are not shown: nothing is chosen
+    // (D on the Gender tab set Kliff female for the next start).
+    if (g_unsupported && vk != VK_ESCAPE && vk != VK_RETURN && vk != VK_SPACE)
+    {
+        ReleaseSRWLockExclusive(&g_lock);
+        return;
+    }
 
     switch (vk)
     {
@@ -1324,6 +1830,12 @@ void MenuKey(int vk)
         CameraToggleView();
         break;
 
+    // The headgear off, all armor off, everything on (as the barber's G).
+    case 'G':
+        g_armorStep = (g_armorStep + 1) % 3;
+        ArmorSetStep(g_char, g_armorStep);
+        break;
+
     // A Face or Body Shape page's sliders back to 0; with Shift, the whole look.
     case 'X':
         if (shift)
@@ -1352,11 +1864,17 @@ void MenuKey(int vk)
         break;
 
     default:
-        // 1..9 and 0 jump to the first ten tabs.
+        // 1..9 and 0 jump to the first ten tabs, as Tab does.
         if (vk >= '1' && vk <= '9' && vk - '1' < TAB_COUNT)
+        {
             g_tab = vk - '1';
+            g_scrollRow = g_sliderRow = 0;
+        }
         else if (vk == '0' && TAB_COUNT >= 10)
+        {
             g_tab = 9;
+            g_scrollRow = g_sliderRow = 0;
+        }
         break;
     }
 
@@ -1480,8 +1998,6 @@ static ID2D1Bitmap* Icon(const std::wstring& path, int* budget)
     g_icons[path] = bitmap;
     return bitmap;
 }
-
-static bool g_unsupported = false;
 
 void MenuSetUnsupported()
 {
@@ -1663,7 +2179,7 @@ void MenuDraw(const OverlayDrawContext& ctx)
 
     float gx0 = x0 + 24 * s, gx1 = x1 - 24 * s;
     Text(dc, subs, st.caption, D2D1::RectF(gx0, y0 + 76 * s, gx1, y0 + 104 * s), st.text);
-    Text(dc, L"Tab: area    Q / E: page    Arrows: choose    R: face / body    Mouse: turn", st.caption,
+    Text(dc, L"Tab: area    Q / E: page    Arrows: choose    R: face / body    G: armor    Mouse: turn", st.caption,
         D2D1::RectF(gx0, y0 + 104 * s, gx1, y0 + 132 * s), st.dim);
 
     // Tab bar
@@ -1691,7 +2207,8 @@ void MenuDraw(const OverlayDrawContext& ctx)
         for (int i = 0; i < page.sliderCount; ++i)
         {
             int index = page.sliders[i];
-            bool height = index == SLIDER_HEIGHT;
+            bool height = index == SLIDER_HEIGHT || index == SLIDER_HEAD_SIZE;
+            bool underwear = index == SLIDER_UNDERWEAR;
             bool body = IsBodySlider(index);
             bool face = IsFaceSlider(index) || body;
             int lo = 0, hi = 100, value;
@@ -1700,7 +2217,12 @@ void MenuDraw(const OverlayDrawContext& ctx)
             {
                 lo = HEIGHT_MIN;
                 hi = HEIGHT_MAX;
-                value = IdentityHeight(g_char);
+                value = index == SLIDER_HEIGHT ? IdentityHeight(g_char) : IdentityHeadSize(g_char);
+            }
+            else if (underwear)
+            {
+                hi = 1;
+                value = IdentityHideUnderwear(g_char) ? 1 : 0;
             }
             else if (face)
             {
@@ -1730,6 +2252,8 @@ void MenuDraw(const OverlayDrawContext& ctx)
             wchar_t number[16];
             if (height)
                 swprintf_s(number, value ? L"%+d%%" : L"0%%", value);
+            else if (underwear)
+                swprintf_s(number, value ? L"On" : L"Off");
             else if (face)
                 swprintf_s(number, value ? L"%+d" : L"0", value);
             else
@@ -1745,7 +2269,9 @@ void MenuDraw(const OverlayDrawContext& ctx)
         // Grid of options
         float cellW = (gx1 - gx0) / GRID_COLUMNS;
         float cellH = 190 * s;
-        int visibleRows = (int)((footerTop - contentTop) / cellH);
+        // The Presets pages' note is always there: the rows stop above it.
+        bool presets = page.kind == PAGE_PRESET_LOAD || page.kind == PAGE_PRESET_SAVE;
+        int visibleRows = (int)((footerTop - (presets ? 52 * s : 0) - contentTop) / cellH);
 
         if (visibleRows < 1) visibleRows = 1;
 
@@ -1821,9 +2347,9 @@ void MenuDraw(const OverlayDrawContext& ctx)
 
     if (page.kind == PAGE_SLIDERS && page.sliders[0] == SLIDER_HEIGHT)
     {
-        note = IdentityHeight(g_char) != IdentityLoadedHeight(g_char)
-            ? L"Preview: restart the game so the body and animations fit this height."
-            : L"Height shows at once; after a change, restart the game so the body and animations fit.";
+        note = IdentityHeight(g_char) != IdentityLoadedHeight(g_char) || IdentityHeadSize(g_char) != IdentityLoadedHeadSize(g_char)
+            ? L"Preview: restart the game so the body and animations fit."
+            : L"Height and head size show at once; after a change, restart the game so the body and animations fit.";
     }
 
     bool bodyPage = page.kind == PAGE_SLIDERS && IsBodySlider(page.sliders[0]);
@@ -1836,6 +2362,12 @@ void MenuDraw(const OverlayDrawContext& ctx)
     // Only when it matters: the note would sit over the labels of the list's last row.
     if (page.kind == PAGE_EYES && EyesOwnHeadsOff())
         note = L"Eye colour is off: another mod (Cloak Remover or similar) replaces the game's part table.";
+
+    if (page.kind == PAGE_PRESET_LOAD)
+        note = L"A slot's look shows a moment after you stop on it; None takes it back. Each race and gender has 10 slots, shared with the Barber edition.";
+
+    if (page.kind == PAGE_PRESET_SAVE)
+        note = L"Pick a slot, then press Space: your look is kept in it as the editor closes. Esc saves nothing.";
 
     wchar_t absent[160];
 

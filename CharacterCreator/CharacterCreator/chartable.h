@@ -41,6 +41,14 @@ int CharTableIndexOf(const char* name);
 bool CharTableReadRaw(int index, size_t offset, void* out, size_t size);
 bool CharTableWriteRaw(int index, size_t offset, const void* data, size_t size);
 
+// Since the game update of 2026-11-26 the game makes an entry only when it is asked
+// for and lets it go again 30 s after it was last asked for: CharTableEntry asks the
+// game's lookup (the entry stays 30 s), and the hook calls onLoaded(index, entry)
+// for every entry the game makes (on the game's thread, inside its lookup).
+typedef void (*CharTableLoadedFn)(int index, uintptr_t entry);
+void CharTableHookLoader(CharTableLoadedFn onLoaded);
+bool CharTableWriteEntry(uintptr_t entry, size_t offset, const void* data, size_t size);
+
 int CharTableCount();
 uintptr_t CharTableEntry(int index);     // address of an entry, 0 if unknown
 bool CharTableName(int index, char* out, size_t size);

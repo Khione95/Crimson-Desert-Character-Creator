@@ -120,7 +120,11 @@ def paints(model, mask):
     """Whether the mask paints anything on the model."""
     subs = json.load(open(os.path.join(MESHES, model + '.json')))
     data = np.load(os.path.join(MESHES, model + '.npz'))
-    h, w = mask.shape
+    # Small marks (beauty marks) fall between the vertices: each looks at the
+    # highest value of its cell of 16 x 16 texels.
+    k = 16
+    h, w = mask.shape[0] // k, mask.shape[1] // k
+    mask = mask[:h * k, :w * k].reshape(h, k, w, k).max(axis=(1, 3))
     weights = []
     for i, s in enumerate(subs):
         if 'eyecover' in (s['shader'] + s['name']).lower() or s['texture'] or not len(data[f'pos{i}']):
@@ -141,7 +145,8 @@ def game_picture(name):
     if not _pictures:
         for e in game_files.entries(r'^ui/texture/image/customizeimage/'):
             _pictures[os.path.basename(e['path']).lower()] = e['path']
-    return _pictures.get(f'cd_itemicon_barbershop_{name.lower()}.dds')
+    # The makeup's are named with cd_ before the texture's phw_.
+    return _pictures.get(f'cd_itemicon_barbershop_{name.lower()}.dds') or _pictures.get(f'cd_itemicon_barbershop_cd_{name.lower()}.dds')
 
 
 def flat_tattoo(path, out):

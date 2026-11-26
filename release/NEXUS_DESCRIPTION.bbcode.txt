@@ -1,5 +1,5 @@
 [size=4][b]Source code[/b][/size]
-The plugin's full source code is public on [url=https://github.com/Khione95/Crimson-Desert-Character-Creator]GitHub[/url], so anyone can check exactly what [i]CharacterCreator.asi[/i] does. If a new version is still being reviewed by Nexus, you can also download it from the [url=https://github.com/Khione95/Crimson-Desert-Character-Creator/releases]GitHub releases[/url] page.
+The plugin's source code up to version 9.1.21 is public on [url=https://github.com/Khione95/Crimson-Desert-Character-Creator]GitHub[/url]. New versions are released here on Nexus.
 
 
 [url=https://discord.gg/mdnVxNE3fw][size=5][font=Impact][b]DISCORD SERVER[/b][/font][/size][/url]
@@ -20,17 +20,20 @@ Your choices are normal barber changes, kept in your save. There is no extra men
 • [b]Face Details[/b]: mix features of a second head into the chosen one, for many more faces
 • [b]Face Shape[/b]: 24 sliders on any head - face and jaw width, cheekbones, chin, nose, mouth and lips, eyes, brows, ears. Only your character changes, not NPCs
 • [b]Body[/b]: bodies of the character's race and gender, skin colour, shine, brightness and subsurface
-• [b]Body Shape[/b]: 19 sliders, with their own bones for men and women - chest or bust, shoulders, arms, biceps, triceps, forearms, neck, waist, belly, hips, glutes, thighs, quads, calves. Clothes and armor follow. Only your character changes, not NPCs
-• [b]Height[/b]: from -20% to +20%, shown live
+• [b]Body Shape[/b]: 22 sliders made from the game's own body types, for men and women - weight and muscle for the whole body, chest or bust, shoulders, back, arms, biceps, triceps, forearms, neck, waist, belly, hips, glutes, thighs, quads, calves. Smooth at any value, and the pose stays. Clothes and armor follow. Only your character changes, not NPCs
+• [b]Height[/b] and [b]Head size[/b]: from -20% to +20%, shown live
 • [b]Hair[/b]: every hair style of every race and gender, colour, length, shine, hair tips and inner hair colours
 • [b]Beard[/b]: every beard for men, colour, length
 • [b]Eyebrows[/b]: colour, length, brow makeup
 • [b]Eyes[/b]: 21 eye colours, from natural browns, blues and greens to red, gold, ice and cat eyes, plus iris brightness, tint strength, size and pupil size; [b]Eyelashes[/b]: colour, opacity
-• [b]Makeup[/b]: lips, eyeliner, eyeshadow with glitter, blush, highlighter and contour
-• [b]Face and body tattoos[/b]: type, colour, opacity, position, rotation and size
+• [b]Makeup[/b]: lips, eyeliner, eyeshadow with glitter, blush, highlighter and contour - with the 44 styles the game hides at its own barber
+• [b]Face and body tattoos[/b]: all of the game's - 36 for the face (with freckles and beauty marks) and 66 for the body - with colour, opacity, position, rotation and size
 • [b]Scars[/b]: face and body, with colour, opacity, position and size
 • [b]Paint and dirt[/b]: face and body war paint and grime, with colour, opacity, position and size
-• [b]Icons[/b]: every hair, beard, head and body has a picture drawn from its own model on one mannequin, in the style of the game's barber icons. New tabs have icons in the game's style too
+• [b]Underwear[/b]: turn it off for each character, with no other mod needed
+• [b]Armor off at the barber[/b]: G, the barber's Headgear On/Off, also hides all armor - once for the headgear, again for all armor, again for everything back
+• [b]Presets[/b]: save a whole look in one of 10 slots and load it again, on any of the three characters
+• [b]Icons[/b]: every hair, beard, head and body has a picture drawn from its own model on one mannequin, in the style of the game's barber icons, numbered in the lists. New tabs have icons in the game's style too
 • [b]Female Armor Fit[/b] (optional download): male armor reshaped for a woman's body - bust, waist, shoulders, arms - used only when a woman wears it; men keep the original look
 
 [size=4][b]Requirements[/b][/size]
@@ -64,26 +67,31 @@ Body, head and beard are changed to ones that fit. A woman has the female animat
 [size=4][b]Female Armor Fit (optional)[/b][/size]
 A separate download in the Files tab. Most armor in the game only exists for men, and on a woman it looked broad, flat and had wobbly arms. With Female Armor Fit, over 1000 male armor parts (chest, legs, gloves, boots, helmets, shoulders, cloaks...) are reshaped to the female body: bust, narrower waist and shoulders, arms and sleeves that fit. Armor that has a version Damiane can wear uses the game's own women's version. The game switches only while a woman (any race) wears the piece - men and NPCs keep the original.
 1. Import [i]Female Armor Fit[/i] in DMM next to Character Creator and click [b]Apply[/b]. Keep its [i]Dyes[/i] part enabled, so reshaped armor can be dyed.
-2. Don't use it together with mods that also replace the game's part table (for example Cloak Remover) or that swap the same armor pieces to other armor for women (for example my Female Armor Module) - use one or the other.
+2. Don't use it together with mods that also replace the game's part table (for example Cloak Remover) or that swap the same armor pieces to other armor for women (for example my Female Armor Module) - use one or the other. Female Armor Module 3.0 needs Character Creator 9.1.25 or newer.
 3. It is made for the current game version. After a game update, disable it until an updated version is out.
-4. Update it together with Character Creator: women's weapons and shields need the matching versions (Character Creator 9.1.18 or newer with Female Armor Fit 1.0.6).
+4. Update it together with Character Creator: women's weapons and shields need the matching versions (Character Creator 9.1.25 or newer with Female Armor Fit 1.0.9).
 A few pieces with unusual models still keep their male shape.
 
 [size=4][b]Good to know[/b][/size]
+• [b]Underwear[/b]: its own tab at the bottom, in both editions: turn it off, for each character, in the game. Other mods that change underwear are not needed for it.
+• [b]Presets[/b]: 10 slots for each race and gender, shared by Kliff, Damiane and Oongka and by both editions. Load shows a slot's whole look at once; Save to keeps your look in a slot when you press Save at the barber (Space in the Anywhere editor).
 • [b]Height[/b] shows at once, in the preview too. Until you restart, arms and shoulders look off while moving; after the restart the character is built at that height and moves normally.
+• [b]Camera[/b]: in play and at the barber it frames every gender, race and height as it frames default Kliff, and follows the height slider at once. If another mod handles the camera's height, add [i]CameraHeight = 0[/i] under [i][Fixes][/i] in [i]<game>\bin64\CharacterCreator.ini[/i] and restart the game.
 • [b]A new head can show dark patches[/b] on the skin until you press Save and restart: the skin is laid out for the head the character was built with.
-• [b]Eye colour[/b]: the head is swapped for about a second while the eyes reload. Each character has their own copy of the heads and eyes, so NPCs keep their own eye colour.
+• [b]Eye colour[/b]: the face reloads with the new eyes in about a second - its makeup and skin colour drop away for a moment and come back. Each character has their own copy of the heads and eyes, so NPCs keep their own eye colour.
+• [b]After changing Body Shape[/b] the body can look a little unsteady while moving: save and load that save again (no restart needed) and it is steady.
 • [b]Face and Body Shape[/b]: the shape shows a moment after you stop moving a slider. 50 is the head's or body's own shape; the slider goes from 0 to 100, not below zero. A few bodies in the list have no shape to change.
 • [b]"Others" is greyed[/b] while a list is on its first option, as the game does for its own tabs.
-• [b]Heads of other races[/b] were made for their own race's body, so some may not sit perfectly at the neck.
+• [b]Heads of other races[/b] were made for their own race's body, so some may not sit perfectly at the neck. Goblin and dwarf heads are brought to a human's size on your character, also when you play as a goblin or dwarf; NPCs keep theirs.
 • [b]Lip sync[/b]: a character played as the other gender keeps their own mouth movements in dialogue, matching what they say.
 • [b]Gliding[/b]: each character glides their own way whatever their gender - Kliff with the crow wings, Damiane with her glider, Oongka with his rocket. If another mod handles gliding, set [i]Glide = 0[/i] under [i][Fixes][/i] in [i]<game>\bin64\CharacterCreator.ini[/i] (DMM's ASI config can edit it) and restart the game.
 • [b]Two-handed swords as a woman[/b]: rolls move the whole body, and the sword sits in the right hand for Kliff's attacks and in the left for her own moves. Both fixes come from sevnupp's [url=https://www.nexusmods.com/crimsondesert/mods/3477]Female Longsword Fix[/url] - thank you! [i]TwoHandGrip = 0[/i] under [i][Fixes][/i] switches the grip fix off.
+• [b]Heeled boots as a woman[/b]: her feet stay on the ground - her heel offsets are built again a moment after each load.
 • [b]New tabs are in English[/b]; the game's own words stay in your language.
 • [b]After a game update[/b] the new tabs switch off, and the barber keeps its own, until an updated version is out.
 • [b]Other mods[/b] that replace the game's decorationparam files, texture palette or cd_item_icon.xml don't work together with this edition.
 • [b]Coming from the Anywhere edition:[/b] its look, gender, race and height are not used by this edition. Its files stay in [i]<game>\bin64\CharacterCreator[/i] for when you go back.
-• [b]Uninstalling:[/b] saves remember body, head, hair and beard by their number in the mod's lists, so without the mod a character may pick up a different one. A barber visit sets it again.
+• [b]Uninstalling:[/b] the game loads a save made with the mod, and its barber opens, without it. Saves remember body, head, hair, beard, tattoos and makeup by their number in the mod's lists, which are longer than the game's. To be safe, first set each of them to its first option at the barber: every list in the game has it. Then choose your look again at the game's own barber.
 • [b]CharacterCreator.asi disappeared or flagged as a virus?[/b] Your antivirus removed it by mistake - a plugin that hooks into the game looks suspicious to them. Restore it (Windows: Windows Security > Virus & threat protection > Protection history) and add exclusions for [b]both[/b] the game folder ([i]...\steamapps\common\Crimson Desert[/i]) and your [b]DMM folder[/b] - DMM keeps its own copy of the .asi in its mods folder and copies it into the game on every Apply. (Windows: Windows Security > Virus & threat protection > Manage settings > Exclusions > Add an exclusion > Folder.)
 
 [size=4][b]Bug reports[/b][/size]

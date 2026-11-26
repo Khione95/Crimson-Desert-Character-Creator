@@ -22,14 +22,17 @@
 // own type; every other state keeps the type the gender gave.
 // ---------------------------------------------------------------------------
 
-// mov rbx,[rax+40h] / mov ebx,[rbx+18h] / mov [rsp+30h],ebx / mov rax,[rcx] /
-// mov dl,2 / call [rax+188h]: in the state change (rva 207124C on the known
-// build, 206E16C on the DLC update's last patch, 206D13C on the patch of 11:19, 206BEDC on the 2026-10-30 update's first; 1EC373C before the 2026-10-30 update). The first 7 bytes are replaced by a jump.
+// mov rdx,[rax+40h] / mov eax,[rdx+18h] / mov [rsp+30h],eax / mov rax,[rcx] /
+// mov dl,2 / call [rax+188h]: in the state change (since the game update of
+// 2026-11-13; before it the same with rbx/ebx: mov rbx,[rax+40h] / mov ebx,[rbx+18h]
+// / mov [rsp+30h],ebx, rva 2074A5C on build 6AED2E85, 207124C, 206E16C on the DLC
+// update's last patch, 1EC373C before the 2026-10-30 update). The first 7 bytes
+// are replaced by a jump.
 static const unsigned char STATE_CHANGE_CODE[] = {
-    0x48, 0x8B, 0x58, 0x40, 0x8B, 0x5B, 0x18, 0x89, 0x5C, 0x24, 0x30, 0x48, 0x8B, 0x01, 0xB2, 0x02,
+    0x48, 0x8B, 0x50, 0x40, 0x8B, 0x42, 0x18, 0x89, 0x44, 0x24, 0x30, 0x48, 0x8B, 0x01, 0xB2, 0x02,
     0xFF, 0x90, 0x88, 0x01, 0x00, 0x00 };
 static const size_t PATCH_SIZE = 7;
-static const uintptr_t KNOWN_RVA = 0x207124C;
+static const uintptr_t KNOWN_RVA = 0x218AE0D;
 
 // The flight states (basic_upper_glide / basic_lower_glide), by the id at
 // +0x18 of the state ([r15+0x10] at the hook): starting, gliding, fast and
@@ -93,8 +96,9 @@ static int CharacterOf(uintptr_t component)
     }
 }
 
-// Called from the jump: component (rbx before the read), the state holder
-// (r15). Returns the type the state change goes on with.
+// Called from the jump: component ([rax+40h], which the game keeps in rdx), the
+// state holder (r15). Returns the type the state change goes on with (in eax,
+// as the game's own read leaves it).
 static uint32_t __cdecl ChooseType(uintptr_t component, uintptr_t holder)
 {
     uint32_t type = *(uint32_t*)(component + 0x18);
@@ -145,24 +149,37 @@ static uintptr_t FindSite()
     {
     }
 
-    // Another build: look through the code section.
+    // Another build (or the place is patched already - by another plugin, or a second copy
+    // of this one): look through the game's code, not its writable protected section.
     IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)(module + ((IMAGE_DOS_HEADER*)module)->e_lfanew);
     IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
+    uintptr_t found = 0;
 
     for (int i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sec)
     {
-        if (!(sec->Characteristics & IMAGE_SCN_MEM_EXECUTE))
+        if (!(sec->Characteristics & IMAGE_SCN_MEM_EXECUTE) || (sec->Characteristics & IMAGE_SCN_MEM_WRITE))
             continue;
 
         const unsigned char* p = (const unsigned char*)(module + sec->VirtualAddress);
         size_t n = sec->Misc.VirtualSize;
 
-        for (size_t o = 0; o + sizeof(STATE_CHANGE_CODE) <= n; ++o)
-            if (p[o] == STATE_CHANGE_CODE[0] && memcmp(p + o, STATE_CHANGE_CODE, sizeof(STATE_CHANGE_CODE)) == 0)
-                return (uintptr_t)(p + o);
+        __try
+        {
+            for (size_t o = 0; o + sizeof(STATE_CHANGE_CODE) <= n; ++o)
+                if (p[o] == STATE_CHANGE_CODE[0] && memcmp(p + o, STATE_CHANGE_CODE, sizeof(STATE_CHANGE_CODE)) == 0)
+                {
+                    if (found)
+                        return 0;   // not unique
+
+                    found = (uintptr_t)(p + o);
+                }
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+        }
     }
 
-    return 0;
+    return found;
 }
 
 void GlideInit()
@@ -188,18 +205,20 @@ void GlideInit()
     size_t n = 0;
     auto put = [&](std::initializer_list<unsigned char> bytes) { for (unsigned char b : bytes) code[n++] = b; };
 
-    put({ 0x48, 0x8B, 0x58, 0x40 });                                // mov rbx,[rax+40h]   (component)
-    put({ 0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53 });  // push rax rcx rdx r8-r11
-    put({ 0x48, 0x89, 0xD9 });                                      // mov rcx,rbx
+    // The game's two instructions leave rdx = the component and eax = the type;
+    // rax itself is overwritten right after (mov rax,[rcx]). Six pushes and 20h
+    // keep rsp 16-aligned at the call, as the game's rsp is there.
+    put({ 0x48, 0x8B, 0x50, 0x40 });                                // mov rdx,[rax+40h]   (component)
+    put({ 0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53 });  // push rcx rdx r8-r11
+    put({ 0x48, 0x89, 0xD1 });                                      // mov rcx,rdx
     put({ 0x4C, 0x89, 0xFA });                                      // mov rdx,r15
-    put({ 0x48, 0x83, 0xEC, 0x28 });                                // sub rsp,28h
+    put({ 0x48, 0x83, 0xEC, 0x20 });                                // sub rsp,20h
     put({ 0x48, 0xB8 });                                            // mov rax,ChooseType
     uintptr_t fn = (uintptr_t)&ChooseType;
     memcpy(code + n, &fn, 8); n += 8;
-    put({ 0xFF, 0xD0 });                                            // call rax
-    put({ 0x48, 0x83, 0xC4, 0x28 });                                // add rsp,28h
-    put({ 0x89, 0xC3 });                                            // mov ebx,eax
-    put({ 0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, 0x58 });  // pop r11-r8 rdx rcx rax
+    put({ 0xFF, 0xD0 });                                            // call rax   (eax: the type)
+    put({ 0x48, 0x83, 0xC4, 0x20 });                                // add rsp,20h
+    put({ 0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59 });  // pop r11-r8 rdx rcx
     put({ 0xE9 });                                                  // jmp back
     int32_t back = (int32_t)((site + PATCH_SIZE) - ((uintptr_t)stub + n + 4));
     memcpy(code + n, &back, 4); n += 4;

@@ -50,6 +50,11 @@ void BodyMarkSaved(int ch);
 // shapes and rebuilds them.
 void FacePoll();
 
+// As the game starts: the characters' body files baked with the Body Shape
+// values last set (body_shape.txt in the data folder), so the shapes the game
+// reads are steady in play (bodyfile.h); memory then gets only changes.
+void BodyShapeStart(const char* dataFolder);
+
 // How many times a character's shapes were written: what shows them must be rebuilt.
 LONG ShapeWrites(int ch);
 
@@ -58,4 +63,9 @@ LONG ShapeWrites(int ch);
 // a face shape by its print (default: Kliff's own head), written without
 // the character being known, then the last player-like character rebuilt.
 void FaceResearchTest(int slider, int value, int print);
+
+// Research (command.txt "bodyrule <1/0>"): the left thigh scaled alone, the
+// right one with its children made up for it, the left upper arm turned by
+// its rows, the right one by its rotation; their records logged. 0 undoes it.
+void BodyResearchRule(int ch, int on);
 #endif

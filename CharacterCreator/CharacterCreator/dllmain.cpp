@@ -6,16 +6,23 @@
 #include "addresses.h"
 #include "commands.h"
 #include "barbertabs.h"
+#include "bodyfile.h"
+#include "camera.h"
 #include "game.h"
 #include "glide.h"
 #include "twohand.h"
+#include "heels.h"
+#include "headspare.h"
+#include "presets.h"
 #include "height.h"
+#include "underwear.h"
 #include "hotkeys.h"
 #include "identity.h"
 #include "lipsync.h"
 #include "eyes.h"
 #include "faceshape.h"
 #include "log.h"
+#include "parttable.h"
 #include "menu.h"
 #include "overlay.h"
 #include "profile.h"
@@ -25,6 +32,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <tlhelp32.h>
 
 static HMODULE g_module = NULL;
 
@@ -72,6 +80,44 @@ static void LogGameBuild()
         (unsigned long)nt->FileHeader.TimeDateStamp, (unsigned long)nt->OptionalHeader.SizeOfImage);
 }
 
+// The other plugins in the game (.asi), one line each: what the plugin shares the game
+// with tells most about a player's trouble. A second Character Creator among them (an
+// older file name left behind) is named as such: both would change the same characters.
+static void LogOtherPlugins()
+{
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+
+    if (snapshot == INVALID_HANDLE_VALUE)
+        return;
+
+    MODULEENTRY32W module = {};
+    module.dwSize = sizeof(module);
+    int others = 0;
+
+    for (BOOL more = Module32FirstW(snapshot, &module); more; more = Module32NextW(snapshot, &module))
+    {
+        size_t length = wcslen(module.szModule);
+
+        if (module.hModule == g_module || length < 4 || _wcsicmp(module.szModule + length - 4, L".asi") != 0)
+            continue;
+
+        wchar_t lower[MAX_MODULE_NAME32 + 1];
+        wcscpy_s(lower, module.szModule);
+        _wcslwr_s(lower);
+        ++others;
+
+        if (wcsstr(lower, L"charactercreator") || wcsstr(lower, L"character creator") || wcsstr(lower, L"charactercustomization"))
+            Log("ANOTHER COPY (or an older version) of the plugin is loaded too: %S - remove it, the two change the same characters", module.szExePath);
+        else
+            Log("other plugin: %S", module.szModule);
+    }
+
+    CloseHandle(snapshot);
+
+    if (!others)
+        Log("other plugins: none");
+}
+
 static DWORD WINAPI MainThread(LPVOID)
 {
     char folder[MAX_PATH];
@@ -79,6 +125,33 @@ static DWORD WINAPI MainThread(LPVOID)
 
     char logPath[MAX_PATH];
     sprintf_s(logPath, "%s\\CharacterCreator.log", folder);
+
+    // One copy of the plugin a game: a second one (an older "Character Creator.asi" left
+    // next to this one, or both editions installed) would hook the same functions, apply
+    // its own look to the same characters and start this log anew. The second one to
+    // start does nothing but add a line to the first one's log.
+    char mutexName[64];
+    sprintf_s(mutexName, "Local\\CharacterCreatorEnhanced.%lu", GetCurrentProcessId());
+    HANDLE only = CreateMutexA(NULL, FALSE, mutexName);
+
+    if (only && GetLastError() == ERROR_ALREADY_EXISTS)
+    {
+        char path[MAX_PATH] = "";
+        GetModuleFileNameA(g_module, path, MAX_PATH);
+        Sleep(2000);    // the first copy's log is open by now
+
+        FILE* log = _fsopen(logPath, "a", _SH_DENYNO);
+
+        if (log)
+        {
+            fprintf(log, "ANOTHER COPY of the plugin is in the game's folder and was not started: %s (%s %s) - remove one of the two\n", path,
+                    PLUGIN_NAME, PLUGIN_VERSION);
+            fclose(log);
+        }
+
+        return 0;
+    }
+
     LogOpen(logPath);
     Log("Character Creator starting");
 
@@ -88,9 +161,12 @@ static DWORD WINAPI MainThread(LPVOID)
 #endif
     SwitchesLoad(folder);
 
-#if !CC_BARBER
     char pluginFolder[MAX_PATH];
     PluginFolder(pluginFolder, sizeof(pluginFolder));
+
+#if CC_BARBER
+    FixesLoad(pluginFolder);
+#else
     HotkeysLoad(pluginFolder);
 
     // Before the game creates its swap chain.
@@ -103,10 +179,15 @@ static DWORD WINAPI MainThread(LPVOID)
     // Give the game time to unpack and initialise before touching it.
     Sleep(5000);
     LogGameBuild();
+    LogOtherPlugins();
 
     // Where the game's functions are: known on this game build, looked up on
     // others (a game update).
     AddressesInit();
+
+    // Which mod serves each of the package's game files (other mods replace the same ones).
+    if (!PartDisabled("filecheck"))
+        PackageFilesCheck();
 
     // On a game version the plugin does not know, nothing of the game is
     // touched; the editor still opens and says so.
@@ -123,6 +204,20 @@ static DWORD WINAPI MainThread(LPVOID)
     }
 
     ProfileInit(folder);
+    PresetsInit(folder);
+
+    // Body Shape is baked into the shape files DMM serves (bodyfile.h) before
+    // a save loads, with the values last set: the game's folder is two up.
+    char game[MAX_PATH];
+    strcpy_s(game, folder);
+
+    for (int up = 0; up < 2; ++up)
+        if (char* slash = strrchr(game, '\\'))
+            *slash = 0;
+
+    BodyFileInit(game, folder);
+    HeadSpareInit(folder);
+    BodyShapeStart(folder);
     CommandsInit(folder);
     MenuInit(folder);
 #if CC_BARBER
@@ -147,6 +242,23 @@ static DWORD WINAPI MainThread(LPVOID)
     if (gameReady && !PartDisabled("height"))
         HeightInit();
 
+    if (gameReady && !PartDisabled("underwear"))
+        UnderwearInit();
+
+    if (gameReady && !PartDisabled("underwear") && FixEnabled("HeelFix"))
+        HeelsInit();
+    else if (gameReady && !FixEnabled("HeelFix"))
+        Log("heels: off in CharacterCreator.ini ([Fixes] HeelFix = 0)");
+    else if (gameReady)
+        Log("heels: off with the underwear part (disable.txt underwear): the fix finds her parts through it");
+
+    bool cameraHeight = gameReady && !PartDisabled("camera") && FixEnabled("CameraHeight");
+
+    if (cameraHeight)
+        CameraHeightInit();
+    else if (gameReady && !FixEnabled("CameraHeight"))
+        Log("camera height: off in CharacterCreator.ini ([Fixes] CameraHeight = 0)");
+
 #if CC_BARBER
     if (gameReady && !PartDisabled("barbertabs"))
         BarberTabsInit();
@@ -157,10 +269,16 @@ static DWORD WINAPI MainThread(LPVOID)
         if (!PartDisabled("table"))
             IdentityPoll();
         MenuPoll();
+
+        if (gameReady)
+            GameMainThreadPoll();
+
         if (gameReady && !PartDisabled("barbertabs"))
             BarberTabsPoll();
         if (gameReady)
             FacePoll();
+        if (cameraHeight)
+            CameraHeightPoll();
         Sleep(100);
     }
 #else
@@ -176,9 +294,14 @@ static DWORD WINAPI MainThread(LPVOID)
         if (!PartDisabled("table"))
             IdentityPoll();
         MenuPoll();
+
+        if (gameReady)
+            GameMainThreadPoll();
+
         if (gameReady)
             FacePoll();
-
+        if (cameraHeight)
+            CameraHeightPoll();
 
         // F6 / F7 / F8 (CharacterCreator.ini) open and close the editor for
         // Kliff / Damiane / Oongka. Uses the "is down" bit: the "pressed since
@@ -192,6 +315,10 @@ static DWORD WINAPI MainThread(LPVOID)
 
             keyDown[ch] = down;
         }
+
+        // Open but not drawable (frame generation): closed, so the game has its keys.
+        if (OverlayCloseAsked())
+            MenuCloseKeeping();
 
         DWORD now = GetTickCount();
 

@@ -19,6 +19,9 @@ A slider moves a group of those bones: offsets at +100, worked out here.
             which print they use. With the tag bone's position: the lists
             name each character's own copy of a shape (private_shapes.py),
             marked by that bone moved a little.
+  Body      the Body Shape sliders' bone moves (body_sliders.py), each
+            listed body's shape by its mark bone, which one each body
+            option uses.
 
 Run after build_data.py (it reads the built lists).
 Usage: python face_sliders.py
@@ -31,6 +34,7 @@ import sys
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import body_sliders  # noqa: E402
 import game_files  # noqa: E402
 import pab  # noqa: E402
 import private_shapes  # noqa: E402
@@ -74,80 +78,9 @@ SLIDERS = [
 ]
 
 
-# Body Shape sliders: bone scale on the body's shape (+0x40 and the local
-# matrix's rows; its shape scale is not read again in play). Only bones
-# without children, so a slider does not grow everything below a bone.
-# (page, name, men's bones, women's bones, mode, amount at +100)
-#   mode 'all': every axis; 'across up' / 'across side': the two axes across
-#   the bone's length (along the axis nearest to up / to the side)
-BODY_SLIDERS = [
-    ('Chest', 'Chest / bust size', ['Bip01 L Chest', 'Bip01 R Chest'], ['Bip01 L Chest', 'Bip01 R Chest'], 'all', 0.6),
-    ('Chest', 'Bust shape (women)', [], ['Bip01 L Chest_sub', 'Bip01 R Chest_sub'], 'all', 0.6),
-    ('Chest', 'Bust sides (women)', [], ['Bip01 L Chest Side', 'Bip01 R Chest Side'], 'all', 0.6),
-    ('Chest', 'Upper chest', ['Bip01 Spine2_Sub'], ['Bip01 L Chest_Muscle', 'Bip01 R Chest_Muscle'], 'all', 0.4),
-    ('Arms', 'Shoulders', ['Bip01 L Clavicle_Up', 'Bip01 R Clavicle_Up', 'Bip01 L Clavicle_Front', 'Bip01 R Clavicle_Front',
-                           'Bip01 L Clavicle_Back', 'Bip01 R Clavicle_Back', 'Bip01 L ClavicleTwist_Back', 'Bip01 R ClavicleTwist_Back'],
-     ['Bip01 L Clavicle_Up', 'Bip01 R Clavicle_Up', 'Bip01 L Clavicle_Front', 'Bip01 R Clavicle_Front', 'Bip01 L Clavicle_Back',
-      'Bip01 R Clavicle_Back', 'Bip01 L ClavicleTwist_Back', 'Bip01 R ClavicleTwist_Back'], 'all', 0.4),
-    ('Arms', 'Upper arms', ['Bip01 L UpperBMuscle', 'Bip01 R UpperBMuscle', 'Bip01 L UpperFMuscle', 'Bip01 R UpperFMuscle',
-                            'Bip01 L UpperFMuscle_sub', 'Bip01 R UpperFMuscle_sub'],
-     ['Bip01 L UpperBMuscle', 'Bip01 R UpperBMuscle', 'Bip01 L UpperFMuscle', 'Bip01 R UpperFMuscle', 'Bip01 L UpperFMuscle_sub',
-      'Bip01 R UpperFMuscle_sub'], 'across side', 0.5),
-    ('Arms', 'Neck', ['Bip01 Neck_Sub'], ['Bip01 Neck_Sub', 'Bip01 Neck_Twist', 'Bip01 L Neck Back', 'Bip01 R Neck Back'], 'across up', 0.3),
-    ('Torso', 'Waist', ['Bip01 Spine_Sub', 'Bip01 Spine1_Sub'], ['Bip01 Spine_Sub', 'Bip01 Spine1_Sub'], 'across up', 0.25),
-    ('Torso', 'Belly', ['Bip01 Spine_Front'], ['Bip01 Spine_Front', 'Bip01 Spine1_Front'], 'all', 1.0),
-    ('Torso', 'Hips', ['Bip01 L Pelvis_Sub', 'Bip01 R Pelvis_Sub'], ['Bip01 L Pelvis_Sub', 'Bip01 R Pelvis_Sub'], 'all', 0.3),
-    ('Torso', 'Glutes', ['Bip01 L Hip', 'Bip01 R Hip'], ['Bip01 L Hip', 'Bip01 R Hip'], 'all', 0.5),
-    ('Legs', 'Thighs', ['Bip01 L Thigh_Front', 'Bip01 R Thigh_Front', 'Bip01 L Thigh_Side', 'Bip01 R Thigh_Side',
-                        'Bip01 L Thigh_In', 'Bip01 R Thigh_In'],
-     ['Bip01 L Thigh_Front', 'Bip01 R Thigh_Front', 'Bip01 L Thigh_Side', 'Bip01 R Thigh_Side', 'Bip01 L Thigh_In',
-      'Bip01 R Thigh_In'], 'across up', 0.35),
-    ('Legs', 'Calves', ['Bip01 L Calf_Back_L', 'Bip01 R Calf_Back_L', 'Bip01 L Calf_Back_R', 'Bip01 R Calf_Back_R'],
-     ['Bip01 L Calf_Back_L', 'Bip01 R Calf_Back_L', 'Bip01 L Calf_Back_R', 'Bip01 R Calf_Back_R'], 'across up', 0.8),
-    # At the end: profiles keep sliders by number.
-    ('Arms', 'Biceps', ['Bip01 L UpperFMuscle', 'Bip01 R UpperFMuscle', 'Bip01 L UpperFMuscle_sub', 'Bip01 R UpperFMuscle_sub'],
-     ['Bip01 L UpperFMuscle', 'Bip01 R UpperFMuscle', 'Bip01 L UpperFMuscle_sub', 'Bip01 R UpperFMuscle_sub'], 'across side', 0.8),
-    ('Arms', 'Triceps', ['Bip01 L UpperBMuscle', 'Bip01 R UpperBMuscle'], ['Bip01 L UpperBMuscle', 'Bip01 R UpperBMuscle'], 'across side', 0.8),
-    ('Arms', 'Forearms', ['Bip01 L ForearmTwist_Side', 'Bip01 R ForearmTwist_Side', 'Bip01 L ForeTwist1', 'Bip01 R ForeTwist1',
-                          'Bip01 L ForeTwist2', 'Bip01 R ForeTwist2'],
-     ['Bip01 L ForearmTwist_Side', 'Bip01 R ForearmTwist_Side', 'Bip01 L ForeTwist01', 'Bip01 R ForeTwist01', 'Bip01 L ForeTwist02',
-      'Bip01 R ForeTwist02', 'Bip01 L ForeTwist03', 'Bip01 R ForeTwist03'], 'across side', 0.5),
-    ('Legs', 'Quads', ['Bip01 L Thigh_Front', 'Bip01 R Thigh_Front'], ['Bip01 L Thigh_Front', 'Bip01 R Thigh_Front'], 'across up', 0.8),
-    ('Legs', 'Outer thighs', ['Bip01 L Thigh_Side', 'Bip01 R Thigh_Side'], ['Bip01 L Thigh_Side', 'Bip01 R Thigh_Side'], 'across up', 0.8),
-    ('Legs', 'Inner thighs', ['Bip01 L Thigh_In', 'Bip01 R Thigh_In'], ['Bip01 L Thigh_In', 'Bip01 R Thigh_In'], 'across up', 0.8),
-]
-# Bones with children used anyway, each child a part that should follow: the
-# men's Neck_Sub carries the shoulder tops (Clavicle_Up), the waist's
-# Spine_Sub / Spine1_Sub the belly fronts, a woman's Chest the bust's front
-# (Chest_sub, which the Bust shape slider scales on its own).
-CHILDREN_ALLOWED = {'Bip01 Neck_Sub', 'Bip01 Spine_Sub', 'Bip01 Spine1_Sub', 'Bip01 L Chest', 'Bip01 R Chest'}
 APPEARANCES = ('character/appearance/1_pc/1_phm/cd_phm_macduff/cd_phm_macduff_00000.app_xml',
                'character/appearance/1_pc/2_phw/cd_phw_damian/cd_phw_damian_00000.app_xml',
                'character/appearance/1_pc/1_phm/cd_phm_oongka/cd_phm_oongka_00000.app_xml')
-
-
-def body_moves(path):
-    """Per body slider and bone: the scale added on each local axis at +100."""
-    bones = pab.read_pab(read_one(path))[1]
-    by = {b['name']: b for b in bones}
-    children = {}
-    for b in bones:
-        children[b['parent']] = children.get(b['parent'], 0) + 1
-    women = '2_phw' in path
-    rows = []
-    for slider, (_, _, men_bones, women_bones, mode, amount) in enumerate(BODY_SLIDERS):
-        for name in (women_bones if women else men_bones):
-            b = by[name]
-            assert name in CHILDREN_ALLOWED or not children.get(bones.index(b)), f'{name} has children'
-            axes = np.array(b['mats']).reshape(4, 4, 4)[0][:3, :3]
-            axes = axes / np.linalg.norm(axes, axis=1, keepdims=True)
-            if mode == 'all':
-                d = [amount] * 3
-            else:
-                along = int(np.argmax(np.abs(axes[:, 1 if mode == 'across up' else 0])))
-                d = [0.0 if a == along else amount for a in range(3)]
-            rows.append((slider, b['hash'], *d))
-    return rows
 
 
 def read_one(path):
@@ -250,7 +183,7 @@ def main():
                 if not path or path not in available:
                     continue
                 if path not in by_path:
-                    recs = pabc_records(read_one('character/binary/skeletonvariation/' + path))
+                    recs = pabc_records(private_shapes.fitted(read_one('character/binary/skeletonvariation/' + path), path))
                     shape_bones.update(recs)
                     if not all(h in recs for h in print_hashes + [tag_hash]):
                         by_path[path] = -1
@@ -342,22 +275,42 @@ def body_data(available):
             row[int(ms.group(1))] = by_path[path]
         option_print.append(row)
         own.append(mine)
+    sliders = body_sliders.SLIDERS
     out = ['', '// ---------------------------------------------------------------------------',
-           '// Body Shape', '// ---------------------------------------------------------------------------', '',
-           f'static const int BODY_SLIDER_COUNT = {len(BODY_SLIDERS)};',
+           '// Body Shape (tools/body_sliders.py)', '// ---------------------------------------------------------------------------', '',
+           f'static const int BODY_SLIDER_COUNT = {len(sliders)};',
            'static const wchar_t* const BODY_SLIDER_PAGES[BODY_SLIDER_COUNT] = {',
-           '    ' + ', '.join(f'L"{s[0]}"' for s in BODY_SLIDERS) + ' };',
+           '    ' + ', '.join(f'L"{s[1]}"' for s in sliders) + ' };',
            'static const wchar_t* const BODY_SLIDER_NAMES[BODY_SLIDER_COUNT] = {',
-           '    ' + ', '.join(f'L"{s[1]}"' for s in BODY_SLIDERS) + ' };', '',
-           "// Each slider's scale added on the bone's local axes at +100.",
+           '    ' + ', '.join(f'L"{s[0]}"' for s in sliders) + ' };', '',
+           "// Each slider's change of a bone at its +100 (end 0) and -100 (end 1): position, log of the",
+           '// size factor on its axes, turn vector in its own frame.',
            'static const BodyMove BODY_MOVES_MEN[] = {']
     counts = []
-    for label, skeleton in (('MEN', SKELETONS[0]), ('WOMEN', SKELETONS[1])):
-        if label == 'WOMEN':
+
+    def number(x):
+        s = f'{x:.6g}'
+        return (s if '.' in s or 'e' in s else s + '.0') + 'f'
+
+    def f3(v):
+        return '{ ' + ', '.join(number(x) for x in v) + ' }'
+
+    for label in ('men', 'women'):
+        if label == 'women':
             out.append('static const BodyMove BODY_MOVES_WOMEN[] = {')
-        rows = body_moves(skeleton)
+        rows = body_sliders.moves(label)
         counts.append(len(rows))
-        out += [f'    {{ {s}, 0x{h:08X}u, {x:.3f}f, {y:.3f}f, {z:.3f}f }},' for s, h, x, y, z in rows]
+        out += [f'    {{ {s}, {e}, 0x{h:08X}u, {f3(p)}, {f3(ls)}, {f3(rv)} }},' for s, e, h, p, ls, rv in rows]
+        out.append('};')
+    out += ['', "// Each bone's parent (name hashes), parents first, and its world on the skeleton's rest: the shapes'",
+            "// files are written bone by bone after them (bodyfile.cpp); the rest stands in for a bone a file leaves out."]
+    for label in ('men', 'women'):
+        pairs = body_sliders.parents(label)
+        out.append(f'static const uint32_t BODY_PARENTS_{label.upper()}[][2] = {{')
+        out += ['    ' + ' '.join(f'{{ 0x{h:08X}u, 0x{p:08X}u }},' for h, p in pairs[i:i + 4]) for i in range(0, len(pairs), 4)]
+        out.append('};')
+        out.append(f'static const float BODY_REST_{label.upper()}[][16] = {{')
+        out += ['    { ' + ', '.join(number(x) for x in b['mats'][:16]) + ' },' for b in body_sliders.skeleton(label)]
         out.append('};')
     out += ['', '// The bones body shapes have records for (name hashes).', 'static const uint32_t BODY_BONES[] = {']
     ordered = sorted(bones)
@@ -366,10 +319,11 @@ def body_data(available):
             f"// Each character's copy of a body is marked: {private_shapes.BODY_TAG_BONE} moved along z",
             '// by FACE_TAG_STEP x the mark (the game leaves that bone as loaded).',
             f'static const uint32_t BODY_TAG_BONE = 0x{tag_hash:08X}u;', '',
-            "// gender, the tag bone's position (unmarked), the number of records",
+            "// gender, the tag bone's position (unmarked), the number of records, the game's file (the",
+            "// characters' copies add _zk, _zd, _zo: private_shapes.copy_path)",
             'static const BodyPrint BODY_PRINTS[] = {']
     for path, gender, tag, count in prints:
-        out.append(f'    {{ {gender}, {{ {", ".join(f"{v:.6f}f" for v in tag)} }}, {count} }},   // {path}')
+        out.append(f'    {{ {gender}, {{ {", ".join(f"{v:.6f}f" for v in tag)} }}, {count}, "{path}" }},')
     out += ['};', '', "// Which print each character's body option (slot 0) uses (-1: none).",
             'static const int16_t BODY_OPTION_PRINT[3][256] = {']
     out += ['    { ' + ', '.join(str(v) for v in row) + ' },' for row in option_print]
@@ -378,7 +332,7 @@ def body_data(available):
             '',
             '// Each body shape\'s skeleton folder: another body to go through and back keeps the skeleton.',
             'static const uint8_t BODY_PRINT_FOLDER[] = { ' + ', '.join(str(folders.setdefault(p[0].rsplit('/', 2)[0], len(folders))) for p in prints) + ' };']
-    print(f'body: {len(BODY_SLIDERS)} sliders, {counts[0]} / {counts[1]} bone scales (men / women), '
+    print(f'body: {len(sliders)} sliders, {counts[0]} / {counts[1]} bone moves (men / women), '
           f'{len(prints)} body shapes, own options {own}, skeleton folders {folders}')
     return out
 

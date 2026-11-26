@@ -5,6 +5,8 @@ pale cracked stone on the dark disc.
   Body  the body tattoo tab's figure, with the tattoo lines filled in
   Eyes  the eyeliner tab's eye inside a plain almond, without the wings
   Identity  two of that head, side by side (Gender and Race)
+  Underwear  a plain pair of shorts in the same stone
+  Presets  that head inside a portrait card
 
   python tools/barber_icons.py <out folder>   writes <name>.dds and a sheet.png
 """
@@ -20,7 +22,8 @@ import game_files  # noqa: E402
 
 SIZE = 256
 NAMES = {'head': 'ItemIcon_ItemGroup_makeup_cc_Head', 'body': 'ItemIcon_ItemGroup_makeup_cc_Body',
-         'eyes': 'ItemIcon_ItemGroup_makeup_cc_Eyes', 'identity': 'ItemIcon_ItemGroup_makeup_cc_Identity'}
+         'eyes': 'ItemIcon_ItemGroup_makeup_cc_Eyes', 'identity': 'ItemIcon_ItemGroup_makeup_cc_Identity',
+         'underwear': 'ItemIcon_ItemGroup_makeup_cc_Underwear', 'presets': 'ItemIcon_ItemGroup_makeup_cc_Presets'}
 
 
 def game_icon(name):
@@ -161,10 +164,42 @@ def identity():
     return out
 
 
+def underwear():
+    scale = 4
+    points = [(64, 88), (192, 88), (198, 168), (146, 168), (128, 130), (110, 168), (58, 168)]
+    shape = Image.new('L', (SIZE * scale, SIZE * scale), 0)
+    d = ImageDraw.Draw(shape)
+    d.polygon([(x * scale, y * scale) for x, y in points], fill=255)
+    # A dark line under the waistband.
+    d.line([(61 * scale, 106 * scale), (195 * scale, 106 * scale)], fill=0, width=5 * scale)
+    figure = np.array(shape.resize((SIZE, SIZE), Image.LANCZOS).filter(ImageFilter.GaussianBlur(0.8))).astype(np.float32)
+    return compose(game_icon('head'), figure)
+
+
+def presets():
+    """The head, smaller, inside a portrait card's frame."""
+    scale = 4
+    card = Image.new('L', (SIZE * scale, SIZE * scale), 0)
+    d = ImageDraw.Draw(card)
+    box = [70 * scale, 46 * scale, 186 * scale, 210 * scale]
+    d.rounded_rectangle(box, radius=14 * scale, fill=255)
+    d.rounded_rectangle([b + (9 * scale if i < 2 else -9 * scale) for i, b in enumerate(box)], radius=8 * scale, fill=0)
+    frame = np.array(card.resize((SIZE, SIZE), Image.LANCZOS)).astype(np.float32)
+    one = np.array(head()).astype(np.float32)
+    small = Image.fromarray((smooth(stone_mask(one)) / 255 * 255).astype(np.uint8))
+    width = int(SIZE * 0.5)
+    small = small.resize((width, width), Image.LANCZOS)
+    inside = Image.new('L', (SIZE, SIZE), 0)
+    inside.paste(small, ((SIZE - width) // 2, (SIZE - width) // 2 + 4))
+    figure = np.maximum(frame, np.array(inside).astype(np.float32))
+    return compose(game_icon('head'), figure)
+
+
 def main(folder):
     os.makedirs(folder, exist_ok=True)
-    sheet = Image.new('RGB', (SIZE * 4, SIZE), (24, 24, 24))
-    for i, (key, make) in enumerate((('head', head), ('body', body), ('eyes', eyes), ('identity', identity))):
+    makers = (('head', head), ('body', body), ('eyes', eyes), ('identity', identity), ('underwear', underwear), ('presets', presets))
+    sheet = Image.new('RGB', (SIZE * len(makers), SIZE), (24, 24, 24))
+    for i, (key, make) in enumerate(makers):
         icon = make()
         icon.save(os.path.join(folder, NAMES[key] + '.dds'), pixel_format='DXT5')
         sheet.paste(icon, (SIZE * i, 0), icon)

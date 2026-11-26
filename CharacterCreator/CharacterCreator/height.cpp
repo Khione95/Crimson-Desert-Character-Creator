@@ -8,6 +8,7 @@
 static const size_t OWNER = 0x10;           // component / controller -> entity
 static const size_t SCALE_OBJECT = 0x1C0;   // component -> scale object
 static const size_t BODY_SCALE = 0x98;      // scale object -> float
+static const size_t HEAD_SCALE = 0x9C;      // scale object -> float
 
 static const DWORD POLL_MS = 100;
 
@@ -22,6 +23,7 @@ struct Found
     uintptr_t object;
     int searches;           // scans for this controller
     DWORD searchedAt;
+    bool noHead;            // the head scale is not where it was
 };
 
 // A character may still be being built when their controller appears.
@@ -99,6 +101,11 @@ static void Scan(const uintptr_t* entities, uintptr_t* components)
     }
 }
 
+static bool Differs(int ch)
+{
+    return IdentityHeight(ch) != IdentityLoadedHeight(ch) || IdentityHeadSize(ch) != IdentityLoadedHeadSize(ch);
+}
+
 // Finds the scale objects of characters whose controller is new.
 static void FindObjects()
 {
@@ -118,10 +125,10 @@ static void FindObjects()
         if (!controller)
             continue;
 
-        // Only a height that differs from the one the character was built
-        // with needs the preview; the search reads gigabytes of memory, and
-        // running it for everyone slowed some players' games down.
-        if (!f.object && IdentityHeight(ch) == IdentityLoadedHeight(ch))
+        // Only a height or head size that differs from the one the character
+        // was built with needs the preview; the search reads gigabytes of memory,
+        // and running it for everyone slowed some players' games down.
+        if (!f.object && !Differs(ch))
             continue;
 
         if (f.object)
@@ -210,6 +217,31 @@ static void ApplyTo(int ch, Found& f)
             *scale = wanted;
             Log("height: %S %+d%% (body scale %.6f -> %.6f)", CHARACTER_NAMES[ch], IdentityHeight(ch), current, wanted);
         }
+
+        float headBase = IdentityBaseHeadScale(ch);
+
+        if (headBase <= 0 || f.noHead)
+            return;
+
+        float* head = (float*)(f.object + HEAD_SCALE);
+        float headNow = *head;
+        float headWanted = headBase * (100 + IdentityHeadSize(ch)) / 100.0f;
+        float headBuilt = headBase * (100 + IdentityLoadedHeadSize(ch)) / 100.0f;
+        float headLow = headWanted < headBuilt ? headWanted : headBuilt, headHigh = headWanted > headBuilt ? headWanted : headBuilt;
+
+        // As above, for the head scale alone.
+        if (!(headNow > headLow * 0.8f && headNow < headHigh * 1.2f))
+        {
+            Log("height: %S's scale object holds %f, not a head scale - the live head size preview stays off", CHARACTER_NAMES[ch], headNow);
+            f.noHead = true;
+            return;
+        }
+
+        if (headNow - headWanted > 0.00001f || headWanted - headNow > 0.00001f)
+        {
+            *head = headWanted;
+            Log("height: %S head size %+d%% (head scale %.6f -> %.6f)", CHARACTER_NAMES[ch], IdentityHeadSize(ch), headNow, headWanted);
+        }
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
@@ -251,7 +283,7 @@ static void ApplyToCopies()
         if (controller != f.controller)
             f = { controller };
 
-        if (!f.object && IdentityHeight(ch) != IdentityLoadedHeight(ch) && f.searches < COPY_SEARCHES_MAX &&
+        if (!f.object && Differs(ch) && f.searches < COPY_SEARCHES_MAX &&
             (!f.searches || now - f.searchedAt >= COPY_SEARCH_RETRY_MS) && ReadPtr(controller + OWNER, &f.entity) && f.entity)
         {
             uintptr_t entities[CHARACTER_COUNT] = {};

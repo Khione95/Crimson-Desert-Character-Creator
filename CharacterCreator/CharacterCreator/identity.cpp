@@ -3,6 +3,7 @@
 #include "addresses.h"
 #include "chartable.h"
 #include "game.h"
+#include "headspare.h"
 #include "log.h"
 #include "switches.h"
 
@@ -35,6 +36,10 @@ static volatile LONG g_loadedRace[CHARACTER_COUNT] = { -1, -1, -1 };
 static volatile LONG g_height[CHARACTER_COUNT];                     // percent
 static volatile LONG g_loadedHeight[CHARACTER_COUNT] = { 0, 0, 0 };
 static float g_baseScale[CHARACTER_COUNT];                          // before the height
+static volatile LONG g_headSize[CHARACTER_COUNT];                   // percent
+static volatile LONG g_loadedHeadSize[CHARACTER_COUNT] = { 0, 0, 0 };
+static float g_baseHeadScale[CHARACTER_COUNT];                      // before the head size
+static volatile LONG g_hideUnderwear[CHARACTER_COUNT];
 static volatile LONG g_femaleMoves[CHARACTER_COUNT] = { 1, 1, 1 };  // female animations for a woman
 static LONG g_startFemaleMoves[CHARACTER_COUNT] = { 1, 1, 1 };      // as the game started
 static volatile LONG g_tableVersion = 1;   // bumped when a gender changes
@@ -52,7 +57,7 @@ static void Save(int ch)
 
     if (f)
     {
-        fprintf(f, "%ld %ld %ld %ld %ld\n", g_gender[ch], g_race[ch], g_height[ch], g_femaleMoves[ch], g_keptHead[ch]);
+        fprintf(f, "%ld %ld %ld %ld %ld %ld %ld\n", g_gender[ch], g_race[ch], g_height[ch], g_femaleMoves[ch], g_keptHead[ch], g_headSize[ch], g_hideUnderwear[ch]);
         fclose(f);
     }
 }
@@ -62,6 +67,7 @@ static void Load(int ch)
     g_gender[ch] = NATIVE_GENDER[ch];
     g_race[ch] = NATIVE_RACE[ch];
     g_height[ch] = 0;
+    g_headSize[ch] = 0;
     g_femaleMoves[ch] = 1;
 
     FILE* f = NULL;
@@ -70,8 +76,8 @@ static void Load(int ch)
     if (!f)
         return;
 
-    int gender = 0, race = 0, height = 0, moves = 1, head = -1;
-    int n = fscanf_s(f, "%d %d %d %d %d", &gender, &race, &height, &moves, &head);
+    int gender = 0, race = 0, height = 0, moves = 1, head = -1, headSize = 0, underwear = 0;
+    int n = fscanf_s(f, "%d %d %d %d %d %d %d", &gender, &race, &height, &moves, &head, &headSize, &underwear);
 
     if (n >= 2 && gender >= 0 && gender < 2 && race >= 0 && race < 4)
     {
@@ -86,8 +92,14 @@ static void Load(int ch)
     if (n >= 4)
         g_femaleMoves[ch] = moves ? 1 : 0;
 
-    if (n == 5)
+    if (n >= 5)
         g_keptHead[ch] = head;
+
+    if (n >= 6 && headSize >= HEAD_SIZE_MIN && headSize <= HEAD_SIZE_MAX)
+        g_headSize[ch] = headSize;
+
+    if (n >= 7)
+        g_hideUnderwear[ch] = underwear ? 1 : 0;
 
     fclose(f);
 }
@@ -95,7 +107,8 @@ static void Load(int ch)
 #if CC_BARBER
 void IdentityKeepHead(int ch, int head)
 {
-    if (!ValidCharacter(ch) || g_keptHead[ch] == head)
+    // Not a spare (headspare.h): worn only for a moment.
+    if (!ValidCharacter(ch) || g_keptHead[ch] == head || HeadSpareIs(ch, head))
         return;
 
     InterlockedExchange(&g_keptHead[ch], head);
@@ -180,6 +193,51 @@ float IdentityBaseScale(int ch)
     return ValidCharacter(ch) ? g_baseScale[ch] : 0;
 }
 
+void IdentityChooseHeadSize(int ch, int size)
+{
+    if (!ValidCharacter(ch) || size < HEAD_SIZE_MIN || size > HEAD_SIZE_MAX || size == g_headSize[ch])
+        return;
+
+    InterlockedExchange(&g_headSize[ch], size);
+    Save(ch);
+    Log("%S head size chosen: %+d%% (applies after a restart)", CHARACTER_NAMES[ch], size);
+}
+
+int IdentityHeadSize(int ch)
+{
+    return ValidCharacter(ch) ? g_headSize[ch] : 0;
+}
+
+int IdentityLoadedHeadSize(int ch)
+{
+    return ValidCharacter(ch) ? g_loadedHeadSize[ch] : 0;
+}
+
+float IdentityBaseHeadScale(int ch)
+{
+    return ValidCharacter(ch) ? g_baseHeadScale[ch] : 0;
+}
+
+void IdentityChooseHideUnderwear(int ch, bool hide)
+{
+    if (!ValidCharacter(ch) || (g_hideUnderwear[ch] != 0) == hide)
+        return;
+
+    InterlockedExchange(&g_hideUnderwear[ch], hide ? 1 : 0);
+    Save(ch);
+    Log("%S underwear %s", CHARACTER_NAMES[ch], hide ? "hidden" : "shown");
+}
+
+bool IdentityHideUnderwear(int ch)
+{
+    return ValidCharacter(ch) && g_hideUnderwear[ch] != 0;
+}
+
+float IdentityOwnScale(int ch)
+{
+    return ValidCharacter(ch) && g_data ? (float)atof(g_data->own[ch].scale.c_str()) : 0;
+}
+
 bool IdentityLoaded(int ch, int* gender, int* race)
 {
     if (!ValidCharacter(ch) || g_loadedGender[ch] < 0)
@@ -231,10 +289,24 @@ static uintptr_t Attribute(uintptr_t element, const char* name)
     return 0;
 }
 
-// Longer values are kept here; the attribute is pointed at them. (The game
-// reads values up to their terminating zero, see eyes.cpp.)
+// Longer values are kept here; the attribute is pointed at them while the
+// parser reads the tree (the game reads values up to their terminating zero,
+// see eyes.cpp), then at the game's own text again: the game frees the tree
+// afterwards, each value with its allocator, and freeing one of these crashed
+// a player's game (2026-11-03, CrimsonDesert.exe+0x4AFB976 on g_store).
 static const int STORE_FIELDS = 8;   // customization, body, scale, head, head scale, hair, eyebrow, eyelash
 static char g_store[CHARACTER_COUNT][STORE_FIELDS][160];
+
+struct Pointed
+{
+    uintptr_t attribute;
+    char* original;
+    char* copy;
+};
+
+static const int MAX_POINTED = 16;
+static thread_local Pointed t_pointed[MAX_POINTED];
+static thread_local int t_pointedCount = 0;
 
 // Sets the attribute's text: in place if it fits, else by pointing the
 // attribute at the plugin's own copy.
@@ -262,9 +334,37 @@ static bool SetValue(uintptr_t attribute, const std::string& value, int ch, int 
         return false;
     }
 
+    if (t_pointedCount >= MAX_POINTED)
+    {
+        Log("  %s: \"%s\" - no room to keep it - kept", what, value.c_str());
+        return false;
+    }
+
     memcpy(copy, value.c_str(), value.size() + 1);
+    t_pointed[t_pointedCount++] = { attribute, text, copy };
     *(char**)(attribute + 0x08) = copy;
     return true;
+}
+
+// The game's own text back in the attributes pointed at g_store since `from`
+// (a parse within a parse keeps the outer one's) - only where an attribute
+// still holds the copy: one released meanwhile is not written to.
+static void PointBack(int from)
+{
+    __try
+    {
+        for (; t_pointedCount > from; --t_pointedCount)
+        {
+            const Pointed& p = t_pointed[t_pointedCount - 1];
+
+            if (*(char**)(p.attribute + 0x08) == p.copy)
+                *(char**)(p.attribute + 0x08) = p.original;
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        t_pointedCount = from;
+    }
 }
 
 // Unlinks the beard prefabs from the Hair element (element +0x38 first child,
@@ -437,6 +537,34 @@ static void ApplyHeight(uintptr_t root, int ch)
         Log("base character: %S height %+d%% (scale %.6f -> %s)", CHARACTER_NAMES[ch], height, base, value);
 }
 
+// Multiplies the head scale (HeadScale) by the chosen head size.
+static void ApplyHeadSize(uintptr_t root, int ch)
+{
+    int size = g_headSize[ch];
+    InterlockedExchange(&g_loadedHeadSize[ch], size);
+
+    uintptr_t scale = Attribute(Child(Child(root, "Head"), "Prefab"), "HeadScale");
+    double base = scale ? atof(Str(scale, 0x08)) : 0;
+
+    if (base <= 0)
+    {
+        Log("base character: %S has no head scale - head size kept", CHARACTER_NAMES[ch]);
+        return;
+    }
+
+    // The live head size (height.h) scales from this.
+    g_baseHeadScale[ch] = (float)base;
+
+    if (!size)
+        return;
+
+    char value[32];
+    sprintf_s(value, "%.6f", base * (100 + size) / 100.0);
+
+    if (SetValue(scale, value, ch, 4, "head scale"))
+        Log("base character: %S head size %+d%% (head scale %.6f -> %s)", CHARACTER_NAMES[ch], size, base, value);
+}
+
 static void SwapBaseCharacter(uintptr_t root, int ch)
 {
     int gender = g_gender[ch], race = g_race[ch];
@@ -448,6 +576,7 @@ static void SwapBaseCharacter(uintptr_t root, int ch)
         InterlockedExchange(&g_loadedRace[ch], race);
         Log("base character: %S built as themselves", CHARACTER_NAMES[ch]);
         ApplyHeight(root, ch);
+        ApplyHeadSize(root, ch);
         return;
     }
 
@@ -483,6 +612,7 @@ static void SwapBaseCharacter(uintptr_t root, int ch)
     Log("base character: %S built as gender %d race %d (%s, %s)", CHARACTER_NAMES[ch], gender, race,
         b.body.c_str(), b.head.c_str());
     ApplyHeight(root, ch);
+    ApplyHeadSize(root, ch);
 }
 
 // Off in releases (every NPC's file is parsed).
@@ -663,8 +793,12 @@ static void* __fastcall HookedParse(void* table, void* root, void* extra, void* 
 {
     if (LOG_PARSED_FILES)
         TryLogParsed(root);
+
+    int pointed = t_pointedCount;
     TrySwap(root);
-    return g_originalParse(table, root, extra, unused);
+    void* result = g_originalParse(table, root, extra, unused);
+    PointBack(pointed);
+    return result;
 }
 
 static void HookParser()
@@ -757,6 +891,9 @@ struct EntryValues
 static EntryValues g_entries[ENTRY_COUNT];
 static uint32_t g_written[ENTRY_COUNT][FIELD_COUNT];    // what was written last
 static bool g_wrote[ENTRY_COUNT][FIELD_COUNT];
+// g_written / g_wrote: also read on the game's thread when it makes an entry again
+// (EntryMade). Never held while calling the game.
+static SRWLOCK g_writtenLock = SRWLOCK_INIT;
 static bool g_tableReady = false;
 static LONG g_appliedVersion = 0;
 
@@ -778,11 +915,19 @@ static const EntryValues* FindEntry(const char* name)
 
 // Remembers every entry's own values. The package no longer contains Female
 // Animations.field.json, so the table starts out as the game has it.
-static bool PrepareTable()
+// TABLE_LATER: the game has not made Kliff's or Damian's entry yet (since the game
+// update of 2026-11-13 an entry's place can be empty for a while): asked again.
+enum TableState { TABLE_OK, TABLE_LATER, TABLE_LEFT };
+
+static TableState PrepareTable()
 {
     for (int e = 0; e < ENTRY_COUNT; ++e)
     {
         g_entries[e].index = CharTableIndexOf(GENDER_ENTRIES[e].name);
+
+        // An entry the game cannot make yet: its own values later (IdentityPoll).
+        if (g_entries[e].index >= 0 && !CharTableEntry(g_entries[e].index))
+            g_entries[e].index = -1;
 
         for (int f = 0; f < FIELD_COUNT; ++f)
             g_entries[e].own[f] = g_entries[e].index >= 0 ? ReadField(g_entries[e].index, FIELDS[f]) : 0;
@@ -793,18 +938,23 @@ static bool PrepareTable()
 
     if (!kliff || !damian)
     {
-        Log("gender: Kliff or Damian not found in the character table");
-        return false;
+        static bool logged = false;
+
+        if (!logged)
+            Log("gender: Kliff or Damian not in the character table yet - looking again");
+
+        logged = true;
+        return TABLE_LATER;
     }
 
     if (kliff->own[SKELETON_FIELD] == damian->own[SKELETON_FIELD])
     {
         // Still has the female skeleton: Female Animations.field.json is mounted.
         Log("gender: Kliff already has female values - remove Female Animations.field.json from the mod");
-        return false;
+        return TABLE_LEFT;
     }
 
-    return true;
+    return TABLE_OK;
 }
 
 // ---------------------------------------------------------------------------
@@ -952,15 +1102,47 @@ static void ApplyGenders()
             if (sourceName && (!g_fieldAllowed[f] || !g_entryAllowed[e] || g_pairExcluded[e][f]))
                 v = g_entries[e].own[f];
 
-            CharTableWriteRaw(index, FIELDS[f].offset, &v, FIELDS[f].size);
+            AcquireSRWLockExclusive(&g_writtenLock);
             g_written[e][f] = v;
             g_wrote[e][f] = true;
+            ReleaseSRWLockExclusive(&g_writtenLock);
+            CharTableWriteRaw(index, FIELDS[f].offset, &v, FIELDS[f].size);
         }
     }
 
     Log("gender: character table set (Kliff %s, Damiane %s, Oongka %s)",
         g_gender[CHAR_KLIFF] ? "female" : "male", g_gender[CHAR_DAMIANE] ? "female" : "male",
         g_gender[CHAR_OONGKA] ? "female" : "male");
+}
+
+// The game made an entry again (since the game update of 2026-11-26 it lets an
+// entry go 30 s after it was last asked for and makes it again from its files when
+// it is next asked for): the values written last go into it before the game uses it.
+// On the game's thread, inside its lookup.
+static void EntryMade(int index, uintptr_t entry)
+{
+    static LONG logged = 0;
+    int set = -1;
+
+    AcquireSRWLockShared(&g_writtenLock);
+
+    for (int e = 0; e < ENTRY_COUNT; ++e)
+    {
+        if (g_entries[e].index != index)
+            continue;
+
+        for (int f = 0; f < FIELD_COUNT; ++f)
+            if (g_wrote[e][f])
+            {
+                CharTableWriteEntry(entry, FIELDS[f].offset, &g_written[e][f], FIELDS[f].size);
+                set = e;
+            }
+    }
+
+    ReleaseSRWLockShared(&g_writtenLock);
+
+    if (set >= 0 && InterlockedIncrement(&logged) <= 20)
+        Log("gender: the game made %s's entry again - its values set", GENDER_ENTRIES[set].name);
 }
 
 // Since the 2026-10-30 update the game replaces the table's list while it starts,
@@ -1022,18 +1204,57 @@ void IdentityPoll()
         g_appliedVersion = 0;
     }
 
+    static DWORD lookedAt = 0;
+    DWORD now = GetTickCount();
+
     if (!g_tableReady)
     {
-        g_tableReady = true;
-        memset(g_wrote, 0, sizeof(g_wrote));
+        if (lookedAt && now - lookedAt < 1000)
+            return;
 
-        if (!PrepareTable())
+        lookedAt = now ? now : 1;
+        AcquireSRWLockExclusive(&g_writtenLock);
+        memset(g_wrote, 0, sizeof(g_wrote));
+        ReleaseSRWLockExclusive(&g_writtenLock);
+        TableState state = PrepareTable();
+
+        if (state == TABLE_LATER)
+            return;
+
+        g_tableReady = true;
+
+        if (state == TABLE_LEFT)
         {
             g_appliedVersion = LONG_MAX;    // leave the table as the game has it
             return;
         }
 
-        Log("gender: character table ready");
+        Log("gender: character table ready (%d characters)", CharTableCount());
+    }
+    else if (g_appliedVersion != LONG_MAX && now - lookedAt >= 1000)
+    {
+        // An entry the game had not made when the table was first read: its own
+        // values now, and the genders written again.
+        lookedAt = now ? now : 1;
+
+        for (int e = 0; e < ENTRY_COUNT; ++e)
+        {
+            if (g_entries[e].index >= 0)
+                continue;
+
+            int index = CharTableIndexOf(GENDER_ENTRIES[e].name);
+
+            if (index < 0 || !CharTableEntry(index))
+                continue;
+
+            g_entries[e].index = index;
+
+            for (int f = 0; f < FIELD_COUNT; ++f)
+                g_entries[e].own[f] = ReadField(index, FIELDS[f]);
+
+            g_appliedVersion = 0;
+            Log("gender: %s's entry is in the character table now", GENDER_ENTRIES[e].name);
+        }
     }
 
     static uintptr_t list = 0;
@@ -1042,8 +1263,10 @@ void IdentityPoll()
     {
         list = CharTableList();
 
+        // Only entries already read: the others come with their own values above.
         for (int e = 0; e < ENTRY_COUNT; ++e)
-            g_entries[e].index = CharTableIndexOf(GENDER_ENTRIES[e].name);
+            if (g_entries[e].index >= 0)
+                g_entries[e].index = CharTableIndexOf(GENDER_ENTRIES[e].name);
     }
 
     LONG version = g_tableVersion;
@@ -1075,6 +1298,7 @@ void IdentityInit(const char* folder, const MenuData* data)
 
     sprintf_s(g_filterPath, "%s\\genderfields.txt", folder);
     LoadGenderFilter();
+    CharTableHookLoader(&EntryMade);
 
     if (!PartDisabled("parser"))
         HookParser();

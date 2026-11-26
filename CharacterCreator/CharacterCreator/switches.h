@@ -15,10 +15,13 @@
 //   height      the live height preview
 //   values      creating appearance values for a character who has none
 //               (left to the game's first barber visit)
-//   camera      the preview camera while the editor is open
+//   camera      the preview camera while the editor is open, and the camera's
+//               height on the character
 //   parttable   the check of whose part table the game loads (parttable.h)
 //   lipsync     lip sync from the character's own folder when played as
 //               another gender
+//   mouthlog    not a part: logs every line whose mouth file is asked for
+//               (a word here switches off every part whose name it contains)
 
 void SwitchesLoad(const char* folder);
 bool PartDisabled(const char* part);

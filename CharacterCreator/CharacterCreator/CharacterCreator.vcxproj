@@ -172,6 +172,10 @@
     </ResourceCompile>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClInclude Include="bodyfile.h" />
+    <ClInclude Include="headspare.h" />
+    <ClInclude Include="heels.h" />
+    <ClInclude Include="presets.h" />
     <ClInclude Include="camera.h" />
     <ClInclude Include="characters.h" />
     <ClInclude Include="chartable.h" />
@@ -188,6 +192,7 @@
     <ClInclude Include="lipsync.h" />
     <ClInclude Include="version.h" />
     <ClInclude Include="height.h" />
+    <ClInclude Include="underwear.h" />
     <ClInclude Include="hotkeys.h" />
     <None Include="signatures.inc" />
     <None Include="faceshape_data.inc" />
@@ -216,18 +221,23 @@
     <ClCompile Include="dllmain.cpp" />
     <ClCompile Include="eyes.cpp" />
     <ClCompile Include="faceshape.cpp" />
+    <ClCompile Include="bodyfile.cpp" />
     <ClCompile Include="parttable.cpp" />
     <ClCompile Include="hotkeys.cpp" />
     <ClCompile Include="barbertabs.cpp" />
     <ClCompile Include="game.cpp" />
     <ClCompile Include="addresses.cpp" />
     <ClCompile Include="lipsync.cpp" />
+    <ClCompile Include="headspare.cpp" />
+    <ClCompile Include="heels.cpp" />
     <ClCompile Include="height.cpp" />
+    <ClCompile Include="underwear.cpp" />
     <ClCompile Include="identity.cpp" />
     <ClCompile Include="log.cpp" />
     <ClCompile Include="menu.cpp" />
     <ClCompile Include="menu_data.cpp" />
     <ClCompile Include="overlay.cpp" />
+    <ClCompile Include="presets.cpp" />
     <ClCompile Include="profile.cpp" />
     <ClCompile Include="research.cpp" />
     <ClCompile Include="watch.cpp" />

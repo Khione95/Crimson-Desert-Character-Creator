@@ -11,37 +11,40 @@
 #include <vector>
 
 // ---------------------------------------------------------------------------
-// The build the addresses were taken from (the game update of 2026-10-31)
+// The build the addresses were taken from (the game update of 2026-11-26)
 // ---------------------------------------------------------------------------
 
-static const DWORD KNOWN_TIMESTAMP = 0x6AE58024, KNOWN_IMAGE_SIZE = 0x13EE0000;
+static const DWORD KNOWN_TIMESTAMP = 0x6B07E5E9, KNOWN_IMAGE_SIZE = 0x13D05000;
 
 // 0: not known on this build (the part that needs it stays off).
 static const uintptr_t KNOWN_RVAS[ADDR_COUNT] = {
-    0x803AE0,       // SetDecoration(controller, index, value, unused)
-    0x805120,       // QueueMeshChange(controller + 0xF8, {slot, old, new})
-    0x7FE1C0,       // Rebuild(controller, appearance list holder)
-    0x441FB0,       // GrowBytes(vector, count)
-    0x160E1C0,      // LoadXml(path, root out, ...)
-    0x2629DC0,      // ParseAppearance(table, root, ...)
-    0x71B6BC0,      // CharacterInfoManager*
-    0x5F0C970,      // scale component vtable
-    0x5F0E158,      // scale object vtable
-    0x5924590,      // CharacterCustomizationController vtable
-    0x5CAB8C8,      // CharacterInfoManager vtable
-    0x3137530,      // BuildLipSyncPath(out, model folder, line)
-    0x716BE08,      // camera settings: distance (+0x00), vertical (+0xA0), horizontal (+0xF0)
-    0x2F1BFC0,      // AttachPart(part, part manager, socket record, child socket, ...)
-    0x71B5CA0,      // the world (the player: +0x30 +0x58 +0xD8 +0x68 +0x40)
-    0x70D1D60,      // the name table (+0x58: 16 bytes a name)
-    0x8039B0,       // NormalizeDecoration(controller, index, value): the value SetDecoration takes
-    0x5D7A6C8,      // AppearanceTableData vtable (the controller's +0x138: Rebuild's second argument)
+    0x86B670,       // SetDecoration(controller, index, value, unused)
+    0x86CC70,       // QueueMeshChange(controller + 0xF8, {slot, old, new})
+    0x867720,       // Rebuild(controller, appearance list holder)
+    0x42E660,       // GrowBytes(vector, count)
+    0x16DB400,      // LoadXml(path, root out, ...)
+    0x278F2D0,      // ParseAppearance(table, root, ...)
+    0x73F2178,      // CharacterInfoManager*
+    0x61214F0,      // scale component vtable
+    0x6122228,      // scale object vtable
+    0x5B3C9D8,      // CharacterCustomizationController vtable
+    0x5EC5030,      // CharacterInfoManager vtable
+    0x32FD930,      // BuildLipSyncPath(out, model folder, line)
+    0x73A6348,      // camera settings: distance (+0x00), vertical (+0xA0), horizontal (+0xF0)
+    0x30D7CD0,      // AttachPart(part, part manager, socket record, child socket, ...)
+    0x73F0D50,      // the world (the player: +0x30 +0x58 +0xD8 +0x68 +0x40)
+    0x730A0E0,      // the name table (+0x58: 16 bytes a name)
+    0x86B540,       // NormalizeDecoration(controller, index, value): the value SetDecoration takes
+    0x5F947E0,      // AppearanceTableData vtable (the controller's +0x138: Rebuild's second argument)
+    0x1494FB0,      // ParsePivotHeight(node iterator, table): one <PivotHeight> of the camera presets
+    0x86B9C0,       // BuildLook(controller, ..., holder, out): the first step of every build of a character's look
 };
 
 static const char* const NAMES[ADDR_COUNT] = {
     "SetDecoration", "QueueMeshChange", "Rebuild", "GrowBytes", "LoadXml", "ParseAppearance",
     "ManagerPointer", "ScaleComponentVtable", "ScaleObjectVtable", "ControllerVtable", "ManagerVtable", "LipSyncPath",
     "CameraSettings", "AttachPart", "WorldPointer", "NamesPointer", "NormalizeDecoration", "AppearanceTableVtable",
+    "CameraPivotParser", "BuildLook",
 };
 
 // Classes found by their RTTI name on other builds.
@@ -96,6 +99,106 @@ bool FunctionHookable(const void* target, const unsigned char* prologue, size_t 
 
     Log("%s: unexpected code (%02X %02X %02X %02X %02X %02X)", what, b[0], b[1], b[2], b[3], b[4], b[5]);
     return false;
+}
+
+// Where a jump at b leads, or NULL (E9 rel32, EB rel8, FF 25 [rip], mov rax / jmp rax,
+// mov r11 / jmp r11, push imm32 / ret).
+static const BYTE* JumpTargetOf(const BYTE* b)
+{
+    if (b[0] == 0xE9)
+        return b + 5 + *(const INT32*)(b + 1);
+    if (b[0] == 0xEB)
+        return b + 2 + *(const INT8*)(b + 1);
+    if (b[0] == 0xFF && b[1] == 0x25)
+        return *(const BYTE* const*)(b + 6 + *(const INT32*)(b + 2));
+    if (b[0] == 0x48 && b[1] == 0xB8 && b[10] == 0xFF && b[11] == 0xE0)
+        return *(const BYTE* const*)(b + 2);
+    if (b[0] == 0x49 && b[1] == 0xBB && b[10] == 0x41 && b[11] == 0xFF && b[12] == 0xE3)
+        return *(const BYTE* const*)(b + 2);
+    if (b[0] == 0x68 && b[5] == 0xC3)
+        return (const BYTE*)(uintptr_t)(*(const UINT32*)(b + 1));
+    return NULL;
+}
+
+static bool InGameImage(const void* p)
+{
+    const BYTE* base = (const BYTE*)GetModuleHandleW(NULL);
+    const IMAGE_NT_HEADERS* nt = (const IMAGE_NT_HEADERS*)(base + ((const IMAGE_DOS_HEADER*)base)->e_lfanew);
+    return (const BYTE*)p >= base && (const BYTE*)p < base + nt->OptionalHeader.SizeOfImage;
+}
+
+// 1 expected, 2 hooked (module filled in), 0 different (found filled in), -1 unreadable.
+static int ReadCodeState(const void* at, const unsigned char* expected, size_t size, BYTE* found, char* module, size_t moduleSize)
+{
+    __try
+    {
+        if (memcmp(at, expected, size) == 0)
+            return 1;
+
+        memcpy(found, at, 16);
+
+        // A jump out of the game's own code is another plugin's hook (the game's own jump
+        // stubs lead into its protected code, inside the image). A hook's first jump often
+        // lands in a small relay that jumps on to the plugin: followed up to three times.
+        const BYTE* target = JumpTargetOf((const BYTE*)at);
+
+        if (!target || InGameImage(target))
+            return 0;
+
+        for (int hop = 0; hop < 3 && target; ++hop)
+        {
+            HMODULE owner = NULL;
+            char path[MAX_PATH];
+
+            if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)target, &owner) &&
+                owner && GetModuleFileNameA(owner, path, MAX_PATH))
+            {
+                const char* name = strrchr(path, '\\');
+                strcpy_s(module, moduleSize, name ? name + 1 : path);
+                break;
+            }
+
+            target = JumpTargetOf(target);
+        }
+
+        return 2;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return -1;
+    }
+}
+
+CodeState ClassifyCode(const void* at, const unsigned char* expected, size_t size, const char* what)
+{
+    if (!at)
+        return CODE_DIFFERENT;
+
+    BYTE found[16] = {};
+    char module[MAX_PATH] = "its own memory";
+    int state = ReadCodeState(at, expected, size, found, module, sizeof(module));
+
+    if (state == 1)
+        return CODE_EXPECTED;
+
+    if (state == 2)
+    {
+        Log("%s: another plugin hooks this already (%s) - working on top of it", what, module);
+        return CODE_HOOKED;
+    }
+
+    if (state < 0)
+        Log("%s: the game's code there cannot be read", what);
+    else
+        Log("%s: not the code expected there (%02X %02X %02X %02X %02X %02X %02X %02X)", what, found[0], found[1], found[2], found[3],
+            found[4], found[5], found[6], found[7]);
+
+    return CODE_DIFFERENT;
+}
+
+bool CodeUsable(const void* at, const unsigned char* expected, size_t size, const char* what)
+{
+    return ClassifyCode(at, expected, size, what) != CODE_DIFFERENT;
 }
 
 // ---------------------------------------------------------------------------

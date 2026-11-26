@@ -23,6 +23,7 @@ import shutil
 import sys
 
 import icon_render
+import type_lists
 from meshparam import SLOT_NAMES, mesh_key, parse, race_code, strip_comments
 
 # The mod's source folders sit on the Desktop.
@@ -225,7 +226,7 @@ RACE_ORDER = ['phm', 'phw', 'pom', 'pow', 'pdm', 'pdw', 'pgm', 'pgw', 'ptm', '']
 FOLDER_ORDER = ['Human Male', 'Human Female', 'Orc Male', 'Orc Female',
                 'Dwarf Male', 'Dwarf Female', 'Goblin Male', 'Goblin Female']
 
-VERSION = '9.1.21'
+VERSION = '9.1.43'
 # Body scales that replace the source's: its goblin woman (0.50) was about half
 # a goblin man's height; 0.88 as for the goblin man.
 BASE_SCALE_FIXES = {'Goblin Female': '0.88'}
@@ -252,7 +253,23 @@ def shared_base_table():
         for source, target in re.findall(r'<Condition SourcePartPrefab="([^"]+)">\s*<If Type="Match" TargetPartPrefab="(zz_[^"]+)"',
                                          open(ARMOR_FIT_RULES, encoding='utf-8-sig').read()):
             copies[source] = target
-    table, added = pappt.add_copies(table, copies)
+    # The DLC's armor copies, their records from the DLC's own table.
+    import faf_dlc_women
+    import game_dlc
+    copies.update(faf_dlc_women.reshaped_parts())
+    table, added = pappt.add_copies(table, copies, game_dlc.part_table())
+    # Female Armor Module's chests without their cloaks (fam_build.py --list).
+    import json
+    cloakless = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'game_data', 'fam_cloakless.json')
+    if os.path.exists(cloakless):
+        table, more = pappt.add_copies(table, json.load(open(cloakless)), game_dlc.part_table(), without_cloak=True)
+        added += more
+    # Female Armor Module's chests without their cloaks (fam_build.py --list).
+    import json
+    cloakless = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'game_data', 'fam_cloakless.json')
+    if os.path.exists(cloakless):
+        table, more = pappt.add_copies(table, json.load(open(cloakless)), game_dlc.part_table(), without_cloak=True)
+        added += more
     print(f"  shared part table: the game's with {added} of Female Armor Fit's {len(copies)} armor copies")
     os.makedirs(os.path.dirname(SHARED_BASE_TABLE), exist_ok=True)
     open(SHARED_BASE_TABLE, 'wb').write(table)
@@ -331,9 +348,8 @@ def add_character_meshes(per_slot, headers):
 def hide_missing_parts(per_slot):
     """Bodies, heads, hair and beards whose part the game's part table no longer has
     (the 2026-10-30 update removed some the mod's lists still name) are kept,
-    hidden: their number stays, and nothing empty is offered. The beard slot's
-    "no beard" stand-in (a model without a part, see NO_BEARD_MESH in menu.cpp)
-    stays as it is."""
+    hidden: their number stays, and nothing empty is offered. The "none"
+    options (NO_PART, a part of the table) stay as they are."""
     import game_files
     import pappt
     table = {n.lower() for n, _, _ in pappt.records(game_files.read(next(game_files.entries(r'^character/bin__/partprefabtable\.pappt$'))))[0]}
@@ -346,6 +362,49 @@ def hide_missing_parts(per_slot):
                 hidden.append(name)
     if hidden:
         print(f'  hidden (no part in the game any more): {", ".join(sorted(set(hidden)))}')
+
+
+# The game's child bodies are never offered as a body: those its files build
+# with the child ragdoll (phm/phw_00_nude_40_6001: scale 0.7, PHM/PHW_Child.hkt)
+# and any of the child class (ptm, ntm). Saves and looks store options by
+# number, so each keeps its number, hidden, and loads an adult body of the same
+# race and gender instead (a look that had one gets that adult body).
+CHILD_BODY_STANDINS = {'phm': 'phm_00_nude_00_0001', 'phw': 'phw_00_nude_00_4001'}
+CHILD_CLASSES = ('ptm', 'ntm')
+
+
+def child_body_standins(per_slot):
+    """{id(body MeshSet): the hidden adult MeshSet written in its place} for
+    the body options that are child bodies."""
+    import game_files
+    bodies = per_slot.get(0, [])
+    names = {ms['names'][0].lower() for ms in bodies if ms['names']}
+    ragdolls = {}
+    for e in game_files.entries(r'^character/prefab/.*\.prefabdata_xml$'):
+        name = e['path'].rsplit('/', 1)[1][:-len('.prefabdata_xml')].lower()
+        if name in names:
+            text = game_files.read(e).decode('utf-8-sig', 'replace')
+            m = re.search(r'<RagdollName\s+FileName="([^"]*)"', text)
+            ragdolls[name] = m.group(1) if m else ''
+
+    def is_child(ms):
+        name = ms['names'][0].lower() if ms['names'] else ''
+        return bool(name) and ('child' in ragdolls.get(name, '').lower() or race_code(ms) in CHILD_CLASSES)
+
+    standins = {}
+    for ms in bodies:
+        if not is_child(ms):
+            continue
+        race = race_code(ms)
+        adults = [a for a in bodies if a['names'] and race_code(a) == race and not is_child(a)
+                  and a['attrs'].get('ShowInGame', 'True').lower() != 'false']
+        adult = next((a for a in adults if a['names'][0] == CHILD_BODY_STANDINS.get(race)), adults[0] if adults else None)
+        if adult is None:
+            raise SystemExit(f'child body {ms["names"][0]}: no adult body of its race ({race}) to put in its place')
+        standins[id(ms)] = {'attrs': dict(adult['attrs'], ShowInGame='False'), 'lists': list(adult['lists']),
+                            'names': list(adult['names']), 'icon': adult['icon']}
+        print(f'  child body {ms["names"][0]} not offered: hidden, {adult["names"][0]} in its place')
+    return standins
 
 
 def add_update_heads(per_slot):
@@ -528,14 +587,34 @@ def add_empty_options(per_slot, headers):
         headers[slot] = header if n else header + f' Default="{len(sets) - 1}"'
 
 
-def write_meshparam(path, per_slot, headers, template):
-    """Writes the merged list, keeping the comment block of the original file."""
+def add_game_slot_attributes(per_slot, headers):
+    """Each slot's Category and Match, as the game's own lists have them: DMM's
+    health check calls lists without them built for an older game version (an
+    error, and says it skips them at mount)."""
+    text = strip_comments(open(os.path.join(ORIGINAL_META, os.path.basename(MESHPARAM)), encoding='utf-8-sig', errors='replace').read())
+    added = 0
+    for m in re.finditer(r'<ParamDesc\s+([^>]*?)/?>', text):
+        a = dict(re.findall(r'(\w+)\s*=\s*"([^"]*)"', m.group(1)))
+        if 'Index' not in a:
+            continue
+        slot = int(a['Index'])
+        extra = ''.join(f' {k}="{a[k]}"' for k in ('Category', 'Match') if k in a)
+        if extra and (slot in per_slot or slot in headers) and 'Category' not in headers.get(slot, ''):
+            headers[slot] = headers.get(slot, '') + extra
+            added += 1
+    print(f'  Category and Match of the game\'s lists on {added} slot(s)')
+
+
+def write_meshparam(path, per_slot, headers, template, standins=None):
+    """Writes the merged list, keeping the comment block of the original file.
+    standins: {id(MeshSet): MeshSet written in its place} (child_body_standins)."""
     head = template[:template.index('<MeshParam>')]
     out = [head.rstrip() + '\n\n<MeshParam>\n']
 
     for slot in sorted(set(per_slot) | set(headers)):
         out.append(f'\t<ParamDesc Index="{slot}"{headers.get(slot, "")}>\n')
         for i, ms in enumerate(per_slot.get(slot, [])):
+            ms = (standins or {}).get(id(ms), ms)
             attrs = ''.join(f' {k}="{v}"' for k, v in ms['attrs'].items())
             out.append(f'\t\t<MeshSet Index="{i}"{attrs}>\n')
             for l in ms['lists']:
@@ -827,6 +906,135 @@ SHIELD_R = ('<PartInOutSocket PartName="MainWeapon_Shield_R" InSocketBone="Spine
 SHIELD_R_OUT = '<PartInOutSocket PartName="MainWeapon_Shield_R" Visible="Out"/>'
 
 
+# Female Armor Module's chests with their built-in cloak's part named Cvoak: the
+# players' descriptions hide that part, and leave the cloak slot free for a cloak.
+CLOAK_HIDDEN = '<PartInOutSocket PartName="Cvoak" Visible="Out"/>'
+# A row of its own gets a part asked about by the game's visibility check, where
+# Hide underwear answers (underwear.cpp). Without Visible it shows as before.
+UNDERWEAR_ROW = '<PartInOutSocket PartName="Underwear"/>'
+PART_DEFINITION = r'0009\character\descriptors\characterpartdefinition.xml'
+
+
+def hidden_cloak_part(game_out):
+    import game_files
+    for name in MALE_DESCRIPTIONS + ['phw_description_player_001.xml']:
+        path = os.path.join(game_out, DESCRIPTION_FOLDER, name)
+        text = open(path, 'rb').read().decode('utf-8-sig')
+        new, done = re.subn(r'(<PartInOutSocketInfo>\r?\n)', lambda m: m.group(1) + chr(9) + CLOAK_HIDDEN + m.group(1)[len('<PartInOutSocketInfo>'):] + chr(9) + UNDERWEAR_ROW + m.group(1)[len('<PartInOutSocketInfo>'):], text, count=1)
+        if not done:
+            raise SystemExit(f'{name}: no socket list')
+        open(path, 'wb').write(chr(0xFEFF).encode('utf-8') + new.encode('utf-8'))
+    entry = next(game_files.entries('^character/descriptors/characterpartdefinition\\.xml$'))
+    text = game_files.read(entry).decode('utf-8-sig')
+    path = os.path.join(game_out, PART_DEFINITION)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    line_end = chr(13) + chr(10) if chr(13) in text else chr(10)
+    open(path, 'wb').write(chr(0xFEFF).encode('utf-8') + (text.rstrip() + line_end + line_end + '<PartName>Cvoak</PartName>' + line_end).encode('utf-8'))
+
+
+# The game's own head rules named the aged Oongka body by its name before the 2026-10-30
+# update, which the part table no longer has: when the rule fired, the game stopped with
+# "XML data invalid" (players with DMM's crash report named this part). Its current name.
+# The game's update of 2026-11-13 fixed its own file: then no copy is shipped.
+HEAD_RULES = 'character/descriptors/conditionalpartprefab/conditionalpartprefab_head.xml'
+OLD_AGED_OONGKA = 'TargetPartPrefab="cd_pom_00_nude_00_0001_oongka_aging"'
+NEW_AGED_OONGKA = 'TargetPartPrefab="pom_00_nude_00_0001_oongka_aging"'
+
+
+def head_rules(game_out):
+    import game_files
+    raw = game_files.read(next(game_files.entries('^' + re.escape(HEAD_RULES) + '$')))
+    text = raw.decode('utf-8-sig')
+    if text.count(OLD_AGED_OONGKA) == 0 and text.count(NEW_AGED_OONGKA) == 1:
+        print('  the game\'s head rules name the aged Oongka body right: no copy of them')
+        return
+    if text.count(OLD_AGED_OONGKA) != 1:
+        raise SystemExit('the game\'s head rules changed: look at the aged Oongka body again')
+    path = os.path.join(game_out, '0009', *HEAD_RULES.split('/'))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    open(path, 'wb').write(chr(0xFEFF).encode('utf-8') + text.replace(OLD_AGED_OONGKA, NEW_AGED_OONGKA).encode('utf-8'))
+
+
+# The "none" options' part: the game's empty one (NO_BEARD_MESH in menu.cpp,
+# names.OVERRIDES). Not a Default anywhere: as a slot's Default it crashed.
+NO_PART = EMPTY_PREFAB
+
+
+def clean_dead_names(game_out):
+    """The finished mesh lists: an option whose part no table has any more (old names
+    the mod's lists still carry) keeps its number, hidden, but names the game's empty
+    part and no skeleton, so that nothing in the list points at what is gone. Only ever
+    hidden options: as a slot's Default the empty part crashes the game (EMPTY_SLOTS).
+    NO_PART is not gone: it stands for "none" on purpose and stays as it is."""
+    import game_dlc
+    import pappt
+    table = open(os.path.join(game_out, '0009', 'character', 'bin__', 'partprefabtable.pappt'), 'rb').read()
+    known = {n.lower() for n, _, _ in pappt.records(table)[0]}
+    known |= {n.lower() for n, _, _ in pappt.records(game_dlc.part_table())[0]}
+    at = pappt.records(table)[1]
+    p = at + 4
+    for _ in range(int.from_bytes(table[at:at + 4], 'little')):
+        k = table[p]
+        known.add(table[p + 1:p + k].rstrip(b'\0').decode('latin-1').lower())
+        p += 1 + k
+        p += 1 + table[p]
+    known.add(EMPTY_PREFAB)
+    gone = set()
+
+    def clean(m):
+        names = re.findall(r'MeshFileName="([^"]+)"', m.group(2))
+        if not names or NO_PART in names or any(n.lower() in known for n in names):
+            return m.group(0)
+        gone.update(names)
+        index = re.search(r'Index="\d+"', m.group(1)).group(0)
+        rest = ' '.join(re.findall(r'(?:DecorationParamIndex|MinValue)="[^"]*"', m.group(1)))
+        head = f'<MeshSet {index} ShowInGame="False"' + (f' {rest}' if rest else '') + '>'
+        return head + f'\n\t\t<MeshList MeshFileName="{EMPTY_PREFAB}"/>\n\t' + m.group(3)
+
+    for name in ('kliff', 'damian', 'oongka'):
+        path = os.path.join(game_out, META, f'meshparam_example_{name}.xml')
+        text = open(path, 'rb').read().decode('utf-8-sig')
+        ending = chr(13) + chr(10) if chr(13) in text else chr(10)
+        new = re.sub(r'(<MeshSet\b[^>]*>)(.*?)(</MeshSet>)', clean, text.replace(chr(13) + chr(10), chr(10)), flags=re.S)
+        open(path, 'wb').write(chr(0xFEFF).encode('utf-8') + new.replace(chr(10), ending).encode('utf-8'))
+    print(f'  dead names in the mesh lists, now the empty part: {", ".join(sorted(gone))}')
+
+
+# An option's picture that is not there: the lists carried paths from older releases
+# (ui/texture/image//k_cd_..., with an empty folder) and the belt's "none" names
+# ui/texture/image//cd_customize_empty_image.dds. Such an option gets the game's empty
+# picture, so no list names a file the game doesn't have. (The Barber edition puts
+# its own pictures on the options afterwards, barber_lists.py.)
+EMPTY_ICON = 'ui/texture/image/customizeimage/cd_customize_empty_image.dds'
+
+
+def fix_icon_paths(game_out):
+    import collections
+    import game_files
+    # Pictures are textures: the game's ui and character textures.
+    have = {e['path'].lower() for e in game_files.entries(r'^(ui|character)/texture/')}
+    for folder, _, files in os.walk(game_out):
+        for f in files:
+            rel = os.path.relpath(os.path.join(folder, f), game_out).replace(os.sep, '/')
+            have.add(rel.split('/', 1)[1].lower() if re.match(r'\d{4}/', rel) else rel.lower())
+    if EMPTY_ICON not in have:
+        raise SystemExit(f'the game has no {EMPTY_ICON} any more: choose another empty picture')
+    fixed = collections.Counter()
+
+    def fix(m):
+        if m.group(1).lower() in have:
+            return m.group(0)
+        fixed[m.group(1)] += 1
+        return f'IconPath="{EMPTY_ICON}"'
+
+    for name in ('kliff', 'damian', 'oongka'):
+        path = os.path.join(game_out, META, f'meshparam_example_{name}.xml')
+        text = open(path, 'rb').read().decode('utf-8-sig')
+        open(path, 'wb').write(chr(0xFEFF).encode('utf-8') + re.sub(r'IconPath="([^"]*)"', fix, text).encode('utf-8'))
+    print(f'  pictures the game does not have, now its empty one: {len(fixed)} paths, {sum(fixed.values())} options'
+          + (f' (e.g. {sorted(fixed)[0]})' if fixed else ''))
+
+
 def male_shield_descriptions(game_out):
     import game_files
     folder = os.path.join(game_out, DESCRIPTION_FOLDER)
@@ -981,6 +1189,8 @@ def main():
     hide_missing_parts(per_slot)
     if args.empty:
         add_empty_options(per_slot, headers)
+    add_game_slot_attributes(per_slot, headers)
+    standins = child_body_standins(per_slot)
     if added:
         print('  added the characters\' own meshes:', ', '.join(added))
     template = open(os.path.join(base, MESHPARAM), encoding='utf-8-sig', errors='replace').read()
@@ -990,7 +1200,7 @@ def main():
         order = character_order(per_slot, name, {0: body, 1: head, 2: hair, MARKER_SLOT: head})
         orders.append({slot: {id(ms): i for i, ms in enumerate(sets)} for slot, sets in order.items()})
         write_meshparam(os.path.join(game_out, META, f'meshparam_example_{name}.xml'),
-                        with_marker(order, extra), headers, template)
+                        with_marker(order, extra), headers, template, standins)
     for slot in sorted(per_slot):
         print(f'  {SLOT_NAMES[slot]:9s} {len(per_slot[slot])} options')
 
@@ -998,6 +1208,12 @@ def main():
                            os.path.join(ORIGINAL_META, os.path.basename(PALETTE)))
     for palette, (game, extra) in sorted(counts.items()):
         print(f'  colour palette {palette}: {game} of the game + {extra} of the mod')
+
+    # The longer tattoo lists and the makeup the game hides (type_lists.py), for
+    # both editions (barber_lists.py writes the Barber's own with its pictures).
+    text, added, shown = type_lists.extend(_read(os.path.join(ORIGINAL_META, TEXTURE_PALETTE_FILE)))
+    _write(os.path.join(game_out, META, TEXTURE_PALETTE_FILE), text)
+    print('  type lists:', ', '.join(f'{i} +{n}' for i, n in sorted(added.items())), f'- {shown} hidden types shown')
 
 
     print('writing menu data')
@@ -1023,6 +1239,9 @@ def main():
 
     for slot in sorted(per_slot):
         for i, ms in enumerate(per_slot[slot]):
+            # A child body's number: the adult body written in its place.
+            key = id(ms)
+            ms = standins.get(key, ms)
             icon = '-'
             src_name = os.path.basename(ms['icon'].replace('/', os.sep))
             src = os.path.join(icon_dir, src_name)
@@ -1043,11 +1262,12 @@ def main():
             shown = 0 if ms['attrs'].get('ShowInGame', 'True').lower() == 'false' else 1
             name = ms['names'][0] if ms['names'] else '-'
             # The game's own lists have an eyebrow part among the heads, hair
-            # and beards (cd_phw_00_eyebrow_00_0001): not offered.
-            if '_eyebrow_' in name or (slot in (1, 5) and ('_head' not in name or name not in head_prefabs)):
+            # and beards (cd_phw_00_eyebrow_00_0001): not offered; nor the
+            # "none" options (the editor has its own None).
+            if '_eyebrow_' in name or name == NO_PART or (slot in (1, 5) and ('_head' not in name or name not in head_prefabs)):
                 shown = 0
             lines.append(f'mesh {slot} {i} {race_code(ms) or "-"} {shown} {icon} {name} '
-                         f'{orders[1][slot][id(ms)]} {orders[2][slot][id(ms)]}')
+                         f'{orders[1][slot][key]} {orders[2][slot][key]}')
 
     # The gender and race pages show a head of each; "none" is the game's empty picture.
     for key, code in (('gender0', 'phm'), ('gender1', 'phw'),
@@ -1070,8 +1290,24 @@ def main():
             counts[shade] = counts.get(shade, 0) + 1
             lines.append(f'color {index} {i} {rgb[0]} {rgb[1]} {rgb[2]} {shade} {counts[shade]}')
 
-    for index, key, lo, hi, default, palette in read_decoration_params(os.path.join(ORIGINAL_META, os.path.basename(DECORATION))):
+    params = read_decoration_params(os.path.join(ORIGINAL_META, os.path.basename(DECORATION)))
+    for index, key, lo, hi, default, palette in params:
         lines.append(f'param {index} {key} {lo} {hi} {default} {palette}')
+
+    # Each character's settings are the decoration file their base character
+    # file names, whatever gender or race they are (identity.cpp keeps it):
+    # Damiane's decorationparam_player_phw.xml has the women's tattoo lists.
+    lines.append('# ownpalette <character 0 Kliff / 1 Damiane / 2 Oongka> <index> <palette>   (where the params differ)')
+    palettes = {p[0]: p[5] for p in params}
+    for ch, path in enumerate(BASE_FILES):
+        named = re.search(r'DecorationParamFile="([^"]+)"', _read(os.path.join(game_out, path)))
+        if not named or named.group(1) == os.path.basename(DECORATION):
+            continue
+        own = read_decoration_params(os.path.join(ORIGINAL_META, named.group(1)))
+        for index, _key, _lo, _hi, _default, palette in own:
+            if palettes.get(index) != palette:
+                lines.append(f'ownpalette {ch} {index} {palette}')
+        print(f'  {named.group(1)} for character {ch}:', sum(1 for p in own if palettes.get(p[0]) != p[5]), 'other palettes')
 
     lines.append('# base <gender> <race> <customization file> <body> <scale> <head> <head scale> <hair>   ("-" = empty)')
     for folder in FOLDER_ORDER:
@@ -1127,8 +1363,12 @@ def main():
     else:
         print('  head_eyes.txt missing - eye colour changes may not reload every head')
 
-    # Each character's starting appearance values (their customization file),
-    # for characters the game has not given values yet (see GameCreateValues).
+    # Each character's starting appearance values (their customization file in
+    # the game as it is now: a copy kept here went stale with the 2026-10-30
+    # update, and its iris size 100 gave black eyes), for characters the game has
+    # not given values yet (see GameCreateValues) and for Reset All. 255 is above
+    # every row's range and means not set: the row's default.
+    import game_files
     lines.append('# start <character> <250 values, one per decoration index>')
     params = read_decoration_params(os.path.join(ORIGINAL_META, os.path.basename(DECORATION)))
     defaults = {index: default for index, key, lo, hi, default, palette in params}
@@ -1137,13 +1377,10 @@ def main():
         by_key.setdefault(key, index)
     for ch, name in enumerate(CUSTOMIZATION_FILES):
         values = [defaults.get(i, 0) for i in range(250)]
-        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'game_data', name)
-        if os.path.exists(path):
-            for key, value in re.findall(r'<Data\s+UIKey="([^"]+)"\s+Value="(\d+)"', open(path, encoding='utf-8-sig').read()):
-                if key in by_key and by_key[key] < 250:
-                    values[by_key[key]] = min(int(value), 255)
-        else:
-            print(f'  {name} missing - {ch} starts from the default values')
+        entry = next(game_files.entries('^character/descriptors/customization/cd_pc/' + re.escape(name) + '$'))
+        for key, value in re.findall(r'<Data\s+UIKey="([^"]+)"\s+Value="(\d+)"', game_files.read(entry).decode('utf-8-sig')):
+            if key in by_key and by_key[key] < 250 and int(value) < 255:
+                values[by_key[key]] = int(value)
         lines.append(f'start {ch} ' + ' '.join(str(v) for v in values))
 
     # Each character's own look (their base character file in the package),
@@ -1153,9 +1390,10 @@ def main():
         values = [v if v else '-' for v in read_base_character(os.path.join(game_out, path))]
         lines.append(f'own {ch} ' + ' '.join(values))
 
-    # Type counts (tattoos, scars...) come from the game's texture palette, or
-    # Slinky's older copy if the game's has not been extracted.
-    game_palette = os.path.join(ORIGINAL_META, TEXTURE_PALETTE_FILE)
+    # Type counts (tattoos, scars...) come from the package's texture palette
+    # (the game's with longer lists), or Slinky's older copy if the game's has
+    # not been extracted.
+    game_palette = os.path.join(game_out, META, TEXTURE_PALETTE_FILE)
     for index, files in sorted(read_texture_palettes(game_palette if os.path.exists(game_palette) else TEXTURE_PALETTE).items()):
         for i, (f, path) in enumerate(files):
             icon = '-'
@@ -1188,6 +1426,8 @@ def main():
     print(f'  {len(converted)} icons converted')
 
     male_shield_descriptions(game_out)
+    hidden_cloak_part(game_out)
+    head_rules(game_out)
     two_hand_dodge(game_out)
 
     # The player characters' own heads and eyes (tools/private_eyes.py), loose
@@ -1214,8 +1454,16 @@ def main():
     private_shapes.build(os.path.join(game_out, '0009'), os.path.join(game_out, META))
     import face_sliders
     face_sliders.main()
+    # Two hidden spare heads per character, for a new eye colour without
+    # another face (tools/eye_spares.py): on the finished lists, the plugin
+    # gets eye_spares.txt.
+    import eye_spares
+    print('eye spares:')
+    eye_spares.build(os.path.join(game_out, '0009'), os.path.join(game_out, META), os.path.join(runtime_out, 'eye_spares.txt'))
     # The table's size, for the plugin to tell whether the game loads this
     # table or another mod's (parttable.cpp).
+    clean_dead_names(game_out)
+    fix_icon_paths(game_out)
     table = os.path.join(game_out, '0009', 'character', 'bin__', 'partprefabtable.pappt')
     with open(os.path.join(runtime_out, 'parttable.txt'), 'w') as f:
         f.write(' '.join(str(n) for n in [os.path.getsize(table)] + ARMOR_FIT_TABLE_SIZES) + chr(10))

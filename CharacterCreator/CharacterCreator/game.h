@@ -66,15 +66,63 @@ bool GameBarberLook(int ch, Appearance* out, uintptr_t* controller, bool* previe
 // The head of the barber's copy swapped on the game's thread (eye colours).
 void GameBarberSwapHead(uintptr_t controller, int option);
 
-// Rows the Barber edition adds to the game's settings (tools/barber_lists.py):
+// Values and parts put on a copy or the character on the game's thread, as the
+// barber's lists and sliders set them (a preset loaded, the Presets lists back to none).
+void GameBarberApplyLook(uintptr_t controller, const Appearance& look, const AppearanceMask& mask);
+#endif
+
+// Rows the Barber edition adds to the game's settings (tools/barber_lists.py),
+// also how a preset keeps the plugin's own values in either edition (presets.h):
 // the sliders of Face and Body Shape, 0..100 with 50 the middle, then the eye
 // colour. Nearly all at 0 or 1 is a save from before them, not a choice.
 static const int BARBER_SHAPE_ROW = 184, BARBER_FACE_ROWS = 24, BARBER_BODY_ROWS = 19, BARBER_EYE_ROW = 227;
 // Gender 0 as last chosen, 1 male, 2 female; race 0 as last chosen, then RACE_* + 1;
-// height 1..100 with 50 the middle (0: a save from before it).
-static const int BARBER_GENDER_ROW = 229, BARBER_RACE_ROW = 230, BARBER_HEIGHT_ROW = 231;
+// height and head size 1..100 with 50 the middle (0: a save from before them).
+static const int BARBER_GENDER_ROW = 229, BARBER_RACE_ROW = 230, BARBER_HEIGHT_ROW = 231, BARBER_HEAD_SIZE_ROW = 232, BARBER_UNDERWEAR_ROW = 233;
+// Body Shape sliders added later (Weight, Muscle, Back): after the others, 0 a save from before them.
+static const int BARBER_BODY_MORE_ROW = 234, BARBER_BODY_MORE_ROWS = 3;
+// Face Details kept in the save (no list shows them): the option + 1 (0: the
+// head's own) and the head it was chosen on + 1. The game hands slot 5 back
+// empty after a load, and the plugin filled it with the head's own (players
+// lost their Face Details at every load).
+static const int BARBER_DETAILS_ROW = 237, BARBER_DETAILS_HEAD_ROW = 238;
+// The Presets part's lists (presets.h): 0 none, 1..10 a slot; acted on once the
+// barber is left with the look confirmed, then back to 0.
+static const int BARBER_PRESET_SAVE_ROW = 239, BARBER_PRESET_LOAD_ROW = 240;
+
+static inline int BarberBodyRow(int slider)
+{
+    return slider < BARBER_BODY_ROWS ? BARBER_SHAPE_ROW + BARBER_FACE_ROWS + slider : BARBER_BODY_MORE_ROW + slider - BARBER_BODY_ROWS;
+}
+
+// A Face or Body Shape slider (-100..100) in its row, and back.
+static inline uint8_t BarberShapeRow(int shape)
+{
+    int row = 50 + shape / 2;
+    return (uint8_t)(row < 0 ? 0 : row > 100 ? 100 : row);
+}
+
+static inline int BarberRowShape(uint8_t row)
+{
+    int shape = ((int)row - 50) * 2;
+    return shape < -100 ? -100 : shape > 100 ? 100 : shape;
+}
+
+// Height and head size (percent) in their rows, and back, rounded to the
+// nearest percent: 1 is -20%, 100 +20% (0 is a save from before the rows).
+static inline uint8_t BarberSizeRow(int size)
+{
+    int row = 50 + (size * 5 + (size > 0 ? 1 : size < 0 ? -1 : 0)) / 2;
+    return (uint8_t)(row < 1 ? 1 : row > 100 ? 100 : row);
+}
+
+static inline int BarberRowSize(uint8_t row)
+{
+    int twice = ((int)row - 50) * 4;
+    return (twice + (twice >= 0 ? 5 : -5)) / 10;
+}
+
 bool GameBarberShapesUnset(const Appearance& look);
-#endif
 
 // Which character a controller belongs to: the package gives Kliff's mesh list
 // kliffCount options in the marker slot, Damiane's one more, Oongka's two more.
@@ -158,3 +206,7 @@ bool GameHeadRebuilding(int ch);
 // The character's values sent again and the game's Rebuild, on a game thread, a
 // moment after the last request (the barber's way: no head swap).
 void GameRequestRebuild(int ch);
+
+// From the plugin's own thread, a few times a second: puts the hook on the game's main
+// thread (rebuilds are done there) and keeps it there.
+void GameMainThreadPoll();

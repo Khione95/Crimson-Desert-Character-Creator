@@ -5,7 +5,10 @@
 #include "game.h"
 #include "identity.h"
 #include "log.h"
+#include "parttable.h"
 #include "menu.h"
+#include "presets.h"
+#include "underwear.h"
 
 #if CC_BARBER
 
@@ -14,6 +17,7 @@
 #include <windows.h>
 
 #include "MinHook.h"
+#include "addresses.h"
 
 // ---------------------------------------------------------------------------
 // The game's barber builds its parts in code (rva 1137A80, build 6AE58024), one
@@ -41,20 +45,26 @@
 // The top row takes five tabs at most: a sixth, far to the right, could not be clicked.
 // ---------------------------------------------------------------------------
 
-static const DWORD KNOWN_TIMESTAMP = 0x6AE58024, KNOWN_IMAGE_SIZE = 0x13EE0000;
-static const uintptr_t SET_VALUE = 0x803AE0, BUILD_PARTS = 0x1137A80, GROW_RECORDS = 0x1149540, SET_MESH = 0x804870, TITLE_OBJECT = 0x3DE3F0, RECORD_CTOR = 0x113F880,
-                       SUB_CTOR = 0x112EB50, SUB_PUSH = 0x1148130, SUB_DTOR = 0x449810, PAIR_PUSH = 0xDF5810, INTERN = 0x149DE70,
-                       NAME_HASH = 0x1545560, MAKE_STRING = 0x3E5530, ASSIGN_STRING = 0x444D80, FREE_STRING = 0x3E56E0;
+static const DWORD KNOWN_TIMESTAMP = 0x6B07E5E9, KNOWN_IMAGE_SIZE = 0x13D05000;
+static const uintptr_t SET_VALUE = 0x86B670, BUILD_PARTS = 0x11E97D0, GROW_RECORDS = 0x11FB340, SET_MESH = 0x86C420, TITLE_OBJECT = 0x3EB650, RECORD_CTOR = 0x11F1610,
+                       SUB_CTOR = 0x11E0710, SUB_PUSH = 0x11FA130, SUB_DTOR = 0x417EE0, PAIR_PUSH = 0xE8C810, INTERN = 0x1568E50,
+                       NAME_HASH = 0x160FFF0, MAKE_STRING = 0x3F1F10, ASSIGN_STRING = 0x474720, FREE_STRING = 0x3F20C0;
 static const unsigned char SET_MESH_START[] = { 0x48, 0x89, 0x5C, 0x24, 0x18, 0x48, 0x89, 0x6C, 0x24, 0x20, 0x57 };
 static const unsigned char BUILD_START[] = { 0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57 };
 static const unsigned char SET_VALUE_START[] = { 0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C, 0x24, 0x18, 0x44, 0x88, 0x4C, 0x24, 0x20 };
-static const unsigned char TITLE_START[] = { 0x4C, 0x8B, 0xDC, 0x49, 0x89, 0x5B, 0x08 };
+// The title lookup since the game update of 2026-11-13: rcx points at the u16 text
+// (sub rsp,28h / movzx r8d,word ptr [rcx]); before it, rcx was unused and edx the text.
+// The title lookup since the game update of 2026-11-26: (manager, key) -> the title,
+// NULL if none (the caller then takes the game's empty one). The game used to ask a
+// function per table with a pointer to the key; it now asks this one for titles,
+// wherever it looks one up (the barber's parts builder too, inline before).
+static const unsigned char TITLE_START[] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20, 0x57 };
 static const unsigned char RECORD_CTOR_START[] = { 0x48, 0x89, 0x4C, 0x24 };
 static const unsigned char SUB_CTOR_START[] = { 0x48, 0x89, 0x4C, 0x24, 0x08, 0x66, 0xC7, 0x01, 0xFF, 0xFF };
 
 static const size_t PARTS = 0x388, RECORD_SIZE = 0x38, RECORD_ICON = 0x08, RECORD_SUBS = 0x10, RECORD_GROUPS = 0x20, RECORD_CAMERA = 0x30, SUB_SIZE = 0x20;
 static const size_t SUB_SLOT = 0x02, SUB_SETTINGS = 0x08, SUB_KIND = 0x18;
-static const uint8_t SLOT_BODY = 0, SLOT_HEAD = 1, SLOT_HAIR = 2, SLOT_DETAILS = 5, SLOT_BY_SETTING = 7;
+static const uint8_t SLOT_BODY = 0, SLOT_HEAD = 1, SLOT_HAIR = 2, SLOT_BEARD = 3, SLOT_DETAILS = 5, SLOT_BY_SETTING = 7;
 static const uint8_t KIND_TYPE = 0, KIND_COLOUR = 1, KIND_SLIDERS = 2;
 
 typedef uintptr_t(__fastcall* BuildPartsFn)(uintptr_t, uintptr_t, uintptr_t, uintptr_t);
@@ -65,7 +75,7 @@ typedef void*(__fastcall* InternFn)(uint32_t*, const char*, int, int);
 typedef uint32_t(__fastcall* NameHashFn)(const char*, uint32_t);
 typedef void*(__fastcall* MakeStringFn)(void*, const char*);
 typedef void(__fastcall* AssignStringFn)(void*, void*);
-typedef void*(__fastcall* TitleFn)(void*, uint32_t);
+typedef void*(__fastcall* TitleFn)(uintptr_t, uint32_t);
 typedef void(__fastcall* SetMeshFn)(uintptr_t, uint32_t, uint32_t);
 
 static BuildPartsFn g_buildParts = NULL;
@@ -108,12 +118,14 @@ struct Slider
 enum Title
 {
     TITLE_HEAD, TITLE_DETAILS, TITLE_FACE_SHAPE, TITLE_SCARS, TITLE_PAINT, TITLE_BODY, TITLE_BODY_SHAPE, TITLE_EYES, TITLE_LASHES, TITLE_TIPS, TITLE_INNER,
-    TITLE_BROW_MAKEUP, TITLE_GLITTER, TITLE_SKIN, TITLE_IRIS, TITLE_HAIR_SHINE, TITLE_FACE_SCARS, TITLE_FACE_PAINT, TITLE_BLANK, TITLE_IDENTITY, TITLE_GENDER, TITLE_RACE, TITLE_COUNT
+    TITLE_BROW_MAKEUP, TITLE_GLITTER, TITLE_SKIN, TITLE_IRIS, TITLE_HAIR_SHINE, TITLE_FACE_SCARS, TITLE_FACE_PAINT, TITLE_BLANK, TITLE_IDENTITY, TITLE_GENDER, TITLE_RACE, TITLE_BEARD, TITLE_UNDERWEAR, TITLE_PRESETS,
+    TITLE_PRESET_SAVE, TITLE_PRESET_LOAD, TITLE_COUNT
 };
 
 static const uint32_t FIRST_TITLE = 0xFE00;
 static const char* const TITLE_WORDS[TITLE_COUNT] = { "Head", "Face Details", "Face Shape", "Body Scars", "Body Paint", "Body", "Body Shape", "Eyes", "Eyelashes",
-    "Hair Tips", "Inner Hair", "Brow Makeup", "Glitter", "Skin", "Eye Details", "Hair Details", "Face Scars", "Face Paint", " ", "Gender and Race", "Gender", "Race" };
+    "Hair Tips", "Inner Hair", "Brow Makeup", "Glitter", "Skin", "Eye Details", "Hair Details", "Face Scars", "Face Paint", " ", "Gender and Race", "Gender", "Race", "Beard", "Underwear", "Presets", "Save to",
+    "Load" };
 
 struct TitleText
 {
@@ -136,12 +148,13 @@ static void* const TITLE_VTABLE[4] = { (void*)&TitleWords, (void*)&TitleWords, (
 static TitleText g_titleTexts[TITLE_COUNT];
 static TitleObject g_titleObjects[TITLE_COUNT];
 
-static void* __fastcall HookedTitle(void* a, uint32_t id)
+// Titles of the plugin's own keys are the plugin's objects; the rest the game's.
+static void* __fastcall HookedTitle(uintptr_t manager, uint32_t id)
 {
     if (id >= FIRST_TITLE && id < FIRST_TITLE + TITLE_COUNT)
         return &g_titleObjects[id - FIRST_TITLE];
 
-    return g_title(a, id);
+    return g_title(manager, id);
 }
 
 static uint16_t Word(Title title)
@@ -328,7 +341,7 @@ static void GroupsFromSubs(uint8_t* part)
 
 static const Slider SKIN[] = { { "skinGlossiness", "Shine" }, { "skinBrightness", "Brightness" }, { "skinSubsurface", "Subsurface" } };
 
-// Rows 184+: ccFace<n> and ccBody<n>, n the slider of faceshape.cpp.
+// Rows 184+: ccFace<n> and ccBody<n>, n the slider of faceshape.cpp (ccBody19+ at 234+).
 static const Slider FACE_SHAPE[] = {
     { "ccFace0", "Face width" }, { "ccFace1", "Jaw width" }, { "ccFace2", "Jaw height" }, { "ccFace3", "Cheekbone width" }, { "ccFace4", "Cheekbone height" },
     { "ccFace5", "Cheek fullness" }, { "ccFace6", "Chin length" }, { "ccFace7", "Chin width" }, { "ccFace8", "Chin forward" }, { "ccFace9", "Nose length" },
@@ -336,7 +349,7 @@ static const Slider FACE_SHAPE[] = {
     { "ccFace15", "Upper lip" }, { "ccFace16", "Lower lip" }, { "ccFace17", "Eye spacing" }, { "ccFace18", "Eye height" }, { "ccFace19", "Eye size" },
     { "ccFace20", "Eye depth" }, { "ccFace21", "Brow height" }, { "ccFace22", "Brow depth" }, { "ccFace23", "Ears out" } };
 static const Slider BODY_SHAPE[] = {
-    { "ccHeight", "Height" }, { "ccBody0", "Chest / bust size" }, { "ccBody1", "Bust shape (women)" }, { "ccBody2", "Bust sides (women)" }, { "ccBody3", "Upper chest" }, { "ccBody4", "Shoulders" },
+    { "ccHeight", "Height" }, { "ccHeadSize", "Head size" }, { "ccBody19", "Weight" }, { "ccBody20", "Muscle" }, { "ccBody0", "Chest / bust size" }, { "ccBody1", "Bust shape (women)" }, { "ccBody2", "Bust sides (women)" }, { "ccBody3", "Upper chest" }, { "ccBody4", "Shoulders" }, { "ccBody21", "Back" },
     { "ccBody5", "Upper arms" }, { "ccBody13", "Biceps" }, { "ccBody14", "Triceps" }, { "ccBody15", "Forearms" }, { "ccBody6", "Neck" }, { "ccBody7", "Waist" },
     { "ccBody8", "Belly" }, { "ccBody9", "Hips" }, { "ccBody10", "Glutes" }, { "ccBody11", "Thighs" }, { "ccBody16", "Quads" }, { "ccBody17", "Outer thighs" },
     { "ccBody18", "Inner thighs" }, { "ccBody12", "Calves" } };
@@ -368,6 +381,8 @@ static const char* const ICON_HEAD = "ItemIcon_ItemGroup_makeup_cc_Head";
 static const char* const ICON_BODY = "ItemIcon_ItemGroup_makeup_cc_Body";
 static const char* const ICON_EYES = "ItemIcon_ItemGroup_makeup_cc_Eyes";
 static const char* const ICON_IDENTITY = "ItemIcon_ItemGroup_makeup_cc_Identity";
+static const char* const ICON_UNDERWEAR = "ItemIcon_ItemGroup_makeup_cc_Underwear";
+static const char* const ICON_PRESETS = "ItemIcon_ItemGroup_makeup_cc_Presets";
 static const char* const CAMERA_FACE = "dyeingcamera_barber_facial";
 static const char* const CAMERA_BODY = "dyeingcamera_barber_bodytattoo";
 static const char* const CAMERA_WHOLE = "dyeingcamera_barber";
@@ -446,7 +461,7 @@ static void AddEyes(RecordList* parts)
 }
 
 // A type list with its colour sub-tab (a list's choice needs one): without
-// words, on a setting without colours, so that it shows nothing.
+// words, on a setting of its own (ccNone, one colour nothing reads).
 static void AddOwnTypeList(uint8_t* group, const char* key)
 {
     AddTypeList(group, key);
@@ -466,6 +481,33 @@ static void AddIdentity(RecordList* parts)
 
     group = NewRecord(groups, Word(TITLE_RACE));
     AddOwnTypeList(group, "ccRace");
+}
+
+static void AddUnderwear(RecordList* parts)
+{
+    uint8_t* part = NewPart(parts, Word(TITLE_UNDERWEAR), ICON_UNDERWEAR, CAMERA_BODY);
+    uint8_t* group = NewRecord(Groups(part), Word(TITLE_UNDERWEAR));
+    AddOwnTypeList(group, "ccHideUnderwear");
+}
+
+// Presets (presets.h): Save to and Load, each none and the slots 1..10.
+static void AddPresets(RecordList* parts)
+{
+    uint8_t* part = NewPart(parts, Word(TITLE_PRESETS), ICON_PRESETS, CAMERA_BODY);
+    AddOwnTypeList(NewRecord(Groups(part), Word(TITLE_PRESET_SAVE)), "ccPresetSave");
+    AddOwnTypeList(NewRecord(Groups(part), Word(TITLE_PRESET_LOAD)), "ccPresetLoad");
+}
+
+// The game offers its Beard part only when a part named Beard is found on the
+// character (rva 113F8A0), and so not to a man who has none at the moment: he
+// could never choose one. Then this one, as the game's: the list, its colour, its length.
+static void AddBeard(RecordList* parts)
+{
+    uint8_t* part = NewPart(parts, Word(TITLE_BEARD), "ItemIcon_ItemGroup_makeup_Beard", CAMERA_FACE);
+    AddMeshList(part, SLOT_BEARD);
+    AddColours(part, "beardColor");
+    Slider length = { "beardLength", "Length" };
+    AddSliders(part, &length, 1);
 }
 
 static void ExtendGameParts(RecordList* parts, int hair)
@@ -513,9 +555,10 @@ static void ExtendGameParts(RecordList* parts, int hair)
     }
 }
 
-// Gender and Race, Head, Body, then the game's parts, with Eyes after the
-// eyebrows. A record's bytes can move: they hold no pointers to themselves.
-static void Arrange(RecordList* parts, uint32_t gameParts, int brow)
+// Gender and Race, Head, Body, then the game's parts, with our Beard after the
+// hair and Eyes after the eyebrows, and Underwear (added last) at the bottom. A
+// record's bytes can move: they hold no pointers to themselves.
+static void Arrange(RecordList* parts, uint32_t gameParts, int hair, int brow, bool beard)
 {
     uint32_t count = parts->count;
     uint8_t* copy = (uint8_t*)malloc((size_t)count * RECORD_SIZE);
@@ -534,12 +577,19 @@ static void Arrange(RecordList* parts, uint32_t gameParts, int brow)
     {
         memcpy(parts->items + at++ * RECORD_SIZE, copy + i * RECORD_SIZE, RECORD_SIZE);
 
+        if (beard && (int)i == hair)
+            memcpy(parts->items + at++ * RECORD_SIZE, copy + (identity + 1) * RECORD_SIZE, RECORD_SIZE);
+
         if ((int)i == brow)
             memcpy(parts->items + at++ * RECORD_SIZE, copy + eyes * RECORD_SIZE, RECORD_SIZE);
     }
 
     if (brow < 0)
         memcpy(parts->items + at++ * RECORD_SIZE, copy + eyes * RECORD_SIZE, RECORD_SIZE);
+
+    // Underwear and Presets, added last, at the bottom.
+    for (uint32_t i = count - (PRESETS_ON ? 2 : 1); i < count; ++i)
+        memcpy(parts->items + at++ * RECORD_SIZE, copy + i * RECORD_SIZE, RECORD_SIZE);
 
     free(copy);
 }
@@ -561,7 +611,7 @@ static void LogParts(RecordList* parts)
 // ---------------------------------------------------------------------------
 
 static const size_t TABLE = 0x128, TABLE_SLOTS = 0x48, TABLE_SLOT_COUNT = 0x50, SLOT_SIZE = 0xC0, SLOT_SHOWN = 0x80, SLOT_SHOWN_COUNT = 0x88;
-static const uintptr_t CONTROLLER_OF = 0x1134510;
+static const uintptr_t CONTROLLER_OF = 0x11E61F0;
 typedef uintptr_t(__fastcall* ControllerOfFn)(uintptr_t);
 static ControllerOfFn g_controllerOf = NULL;
 
@@ -613,11 +663,67 @@ static int OptionToShown(uintptr_t controller, int slot, int option)
 
 // The package's lists show what fits the character as they are. Built as another
 // gender or race, these lists replace them; they stay until the game ends.
+// The lists the barber shows (each slot's "shown" options: a pointer and a count in
+// the game's own option table) are the plugin's while the barber is open, for a
+// character built as another gender or race. The game's own pointer and count are kept
+// and put back as soon as the barber is closed: left in the game's table, the plugin's
+// list was there while the game loaded a boss trial or a rematch, and the game, letting
+// its table go, let go of the plugin's memory with it - a crash "in CharacterCreator.asi"
+// (players, 2026-11-16; a rematch that never finished loading on 2026-11-03 was very
+// likely the same).
+static const int FIT_SLOTS[] = { MESH_BODY, MESH_HEAD, MESH_BEARD, MESH_WHISKERS };
+static uint8_t s_fitLists[CHARACTER_COUNT][4][255];
+static int s_fitCounts[CHARACTER_COUNT][4];
+
+struct GameList
+{
+    uint8_t* slot;          // the game's slot the plugin's list is in (NULL: none)
+    uint8_t* shown;         // the game's own pointer and count there
+    uint32_t count;
+};
+
+static GameList g_gameLists[CHARACTER_COUNT][4];
+static volatile LONG g_partsBuiltAt = 0;
+static SRWLOCK g_fitLock = SRWLOCK_INIT;
+
+// The game's own lists back, wherever the plugin's still stands.
+static void RestoreWhatFits(int ch)
+{
+    AcquireSRWLockExclusive(&g_fitLock);
+
+    for (int i = 0; i < 4; ++i)
+    {
+        GameList& g = g_gameLists[ch][i];
+
+        if (!g.slot)
+            continue;
+
+        __try
+        {
+            if (*(uint8_t**)(g.slot + SLOT_SHOWN) == s_fitLists[ch][i])
+            {
+                // The smaller count first: the list is never read past its end meanwhile.
+                uint32_t now = *(uint32_t*)(g.slot + SLOT_SHOWN_COUNT);
+                *(uint32_t*)(g.slot + SLOT_SHOWN_COUNT) = now < g.count ? now : g.count;
+                *(uint8_t**)(g.slot + SLOT_SHOWN) = g.shown;
+                *(uint32_t*)(g.slot + SLOT_SHOWN_COUNT) = g.count;
+            }
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+        }
+
+        g = {};
+    }
+
+    ReleaseSRWLockExclusive(&g_fitLock);
+}
+
 static void ShowWhatFits(uintptr_t controller)
 {
-    static const int SLOTS[] = { MESH_BODY, MESH_HEAD, MESH_BEARD, MESH_WHISKERS };
-    static uint8_t s_lists[CHARACTER_COUNT][4][255];
-    static int s_counts[CHARACTER_COUNT][4];
+    static const int* const SLOTS = FIT_SLOTS;
+    static uint8_t (*const s_lists)[4][255] = s_fitLists;
+    static int (*const s_counts)[4] = s_fitCounts;
     static bool s_made[CHARACTER_COUNT];
 
     int ch = GameBarberCharacter(controller);
@@ -642,6 +748,8 @@ static void ShowWhatFits(uintptr_t controller)
             s_counts[ch][1], s_counts[ch][2], s_counts[ch][3]);
     }
 
+    AcquireSRWLockExclusive(&g_fitLock);
+
     __try
     {
         for (int i = 0; i < 4; ++i)
@@ -650,8 +758,24 @@ static void ShowWhatFits(uintptr_t controller)
 
             if (s && *(uint8_t**)(s + SLOT_SHOWN) != s_lists[ch][i])
             {
-                *(uint32_t*)(s + SLOT_SHOWN_COUNT) = (uint32_t)s_counts[ch][i];
+                // Another table than the one kept (the game made a new one): the old one
+                // goes back first.
+                GameList& g = g_gameLists[ch][i];
+
+                if (g.slot && g.slot != s && *(uint8_t**)(g.slot + SLOT_SHOWN) == s_lists[ch][i])
+                {
+                    *(uint8_t**)(g.slot + SLOT_SHOWN) = g.shown;
+                    *(uint32_t*)(g.slot + SLOT_SHOWN_COUNT) = g.count;
+                }
+
+                g.slot = s;
+                g.shown = *(uint8_t**)(s + SLOT_SHOWN);
+                g.count = *(uint32_t*)(s + SLOT_SHOWN_COUNT);
+
+                uint32_t now = g.count;
+                *(uint32_t*)(s + SLOT_SHOWN_COUNT) = now < (uint32_t)s_counts[ch][i] ? now : (uint32_t)s_counts[ch][i];
                 *(uint8_t**)(s + SLOT_SHOWN) = s_lists[ch][i];
+                *(uint32_t*)(s + SLOT_SHOWN_COUNT) = (uint32_t)s_counts[ch][i];
             }
         }
     }
@@ -659,11 +783,64 @@ static void ShowWhatFits(uintptr_t controller)
     {
         Log("barber tabs: fault while setting %S's lists", CHARACTER_NAMES[ch]);
     }
+
+    ReleaseSRWLockExclusive(&g_fitLock);
+}
+
+// The object the barber shows parts on (its actor's +0x68, +0x40), if the barber is
+// showing this controller. The actor as rva 11344C0 gets it: a counted reference.
+static const uintptr_t ACTOR_OF = 0x7819D0, ACTOR_RELEASE = 0x16E3B60, ACTOR_REF_VTABLE = 0x5CD4A08;
+static uintptr_t volatile g_barberSelf = 0;
+static uintptr_t g_armorSelf = 0;     // the barber visit the steps of G are for (see BarberArmorUpdate)
+
+struct ActorRef
+{
+    uintptr_t vtable;
+    uintptr_t actor;
+    uint8_t ok;
+    uint8_t rest[0x17];
+};
+
+typedef void(__fastcall* ActorOfFn)(uintptr_t, ActorRef*, uint32_t);
+typedef void(__fastcall* ActorReleaseFn)(ActorRef*);
+
+uintptr_t BarberVisualFor(uintptr_t controller)
+{
+    uintptr_t self = g_barberSelf, visual = 0;
+
+    if (!self || !g_controllerOf)
+        return 0;
+
+    uint8_t* base = (uint8_t*)GetModuleHandleW(NULL);
+
+    __try
+    {
+        if (g_controllerOf(self) != controller)
+            return 0;
+
+        ActorRef ref = {};
+        ((ActorOfFn)(base + ACTOR_OF))(self, &ref, *(uint32_t*)(self + 0x2BC));
+
+        if (ref.ok && ref.actor)
+            visual = *(uintptr_t*)(*(uintptr_t*)(ref.actor + 0x68) + 0x40);
+
+        ref.vtable = (uintptr_t)(base + ACTOR_REF_VTABLE);
+        ((ActorReleaseFn)(base + ACTOR_RELEASE))(&ref);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return 0;
+    }
+
+    return visual;
 }
 
 static uintptr_t __fastcall HookedBuildParts(uintptr_t self, uintptr_t b, uintptr_t c, uintptr_t d)
 {
     uintptr_t result = g_buildParts(self, b, c, d);
+    g_barberSelf = self;
+    g_armorSelf = 0;
+    InterlockedExchange(&g_partsBuiltAt, (LONG)GetTickCount());
 
     __try
     {
@@ -695,12 +872,26 @@ static uintptr_t __fastcall HookedBuildParts(uintptr_t self, uintptr_t b, uintpt
         g_wordSliders = *(uint16_t*)(subs->items + 2 * SUB_SIZE);
 
         int brow = FindPart(parts, "eyeblowsColor");
+        int ch = controller ? GameBarberCharacter(controller) : -1;
+        uint8_t beards[255];
+        bool beard = ch >= 0 && FindPart(parts, "beardColor") < 0 && MenuFittingOptions(ch, MESH_BEARD, beards, 255) > 0;
         ExtendGameParts(parts, hair);
         AddHead(parts);
         AddBody(parts);
         AddEyes(parts);
         AddIdentity(parts);
-        Arrange(parts, gameParts, brow);
+
+        if (beard)
+        {
+            AddBeard(parts);
+            Log("barber tabs: the game offers %S no Beard part, added", CHARACTER_NAMES[ch]);
+        }
+
+        AddUnderwear(parts);
+
+        if (PRESETS_ON)
+            AddPresets(parts);
+        Arrange(parts, gameParts, hair, brow, beard);
         LogParts(parts);
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
@@ -714,6 +905,20 @@ static uintptr_t __fastcall HookedBuildParts(uintptr_t self, uintptr_t b, uintpt
 // ---------------------------------------------------------------------------
 // Choosing a head or body
 // ---------------------------------------------------------------------------
+
+// The copy's Face Details into its rows (game.h): none for the head's own.
+static void KeepDetails(uintptr_t controller, int ch)
+{
+    int head = GameBarberMesh(controller, SLOT_HEAD), details = GameBarberMesh(controller, SLOT_DETAILS);
+    bool own = head < 0 || head == MESH_NONE || details < 0 || details == MESH_NONE || details == MenuHeadDetails(ch, head);
+    Appearance look = {};
+    AppearanceMask mask = {};
+    look.decoration[BARBER_DETAILS_ROW] = own ? 0 : (uint8_t)(details + 1);
+    look.decoration[BARBER_DETAILS_HEAD_ROW] = own ? 0 : (uint8_t)(head + 1);
+    mask.decoration[BARBER_DETAILS_ROW] = mask.decoration[BARBER_DETAILS_HEAD_ROW] = true;
+    GameBarberApplyLook(controller, look, mask);
+    Log("barber tabs: %S's face details %d on head %d kept (%s)", CHARACTER_NAMES[ch], details, head, own ? "the head's own" : "chosen");
+}
 
 static void __fastcall HookedSetMesh(uintptr_t controller, uint32_t slot, uint32_t option)
 {
@@ -743,6 +948,10 @@ static void __fastcall HookedSetMesh(uintptr_t controller, uint32_t slot, uint32
         if (place >= 0)
             g_setMesh(controller, SLOT_DETAILS, (uint32_t)place);
     }
+
+    // Face Details kept in the copy's rows, saved with the look (game.h).
+    if (ch >= 0 && (s == SLOT_DETAILS || otherHead))
+        KeepDetails(controller, ch);
 
     // The game sets the same option again when a tab changes: no rebuild for that.
     if ((s == SLOT_HEAD || s == SLOT_BODY || s == SLOT_DETAILS) && GameBarberMesh(controller, s) != before)
@@ -786,11 +995,7 @@ static const DWORD EYES_AWAY_MS = 1200;   // eye files are read again after abou
 
 static int ShapeValue(uint8_t value, bool unset)
 {
-    if (unset && value <= 1)
-        return 0;
-
-    int shape = ((int)value - 50) * 2;
-    return shape < -100 ? -100 : shape > 100 ? 100 : shape;
+    return unset && value <= 1 ? 0 : BarberRowShape(value);
 }
 
 static void PollEyes(int ch, const Appearance& look, uintptr_t controller, bool preview)
@@ -820,13 +1025,14 @@ static void PollEyes(int ch, const Appearance& look, uintptr_t controller, bool 
 
     // The game keeps eye files while any head wears them: the character's own
     // head and the barber's copy both go away for a moment.
+    // The barber's copy first: it takes the spare (headspare.h), the character
+    // behind it takes another head if the copy's is another of the same kind.
     EyesChoose(ch, colour);
+    int away = preview && look.mesh[MESH_HEAD] != MESH_NONE ? MenuAwayHead(ch, look.mesh[MESH_HEAD]) : -1;
     Appearance own;
 
     if (GameReadAppearance(ch, &own) && own.mesh[MESH_HEAD] != MESH_NONE)
         GameReloadHead(ch, EYES_AWAY_MS, MenuAwayHead(ch, own.mesh[MESH_HEAD]));
-
-    int away = preview && look.mesh[MESH_HEAD] != MESH_NONE ? MenuAwayHead(ch, look.mesh[MESH_HEAD]) : -1;
 
     if (away >= 0)
     {
@@ -846,7 +1052,7 @@ static void PollIdentity(int ch, const Appearance& look, const Appearance* own)
 
     if (h)
     {
-        int height = (h - 50) * 2 / 5;
+        int height = BarberRowSize((uint8_t)h);
         height = height < HEIGHT_MIN ? HEIGHT_MIN : height > HEIGHT_MAX ? HEIGHT_MAX : height;
 
         if (height != IdentityHeight(ch))
@@ -854,6 +1060,17 @@ static void PollIdentity(int ch, const Appearance& look, const Appearance* own)
             IdentityChooseHeight(ch, height);
             Log("%S height chosen: %+d%%", CHARACTER_NAMES[ch], height);
         }
+    }
+
+    int hs = look.decoration[BARBER_HEAD_SIZE_ROW];
+
+    if (hs)
+    {
+        int size = BarberRowSize((uint8_t)hs);
+        size = size < HEAD_SIZE_MIN ? HEAD_SIZE_MIN : size > HEAD_SIZE_MAX ? HEAD_SIZE_MAX : size;
+
+        if (size != IdentityHeadSize(ch))
+            IdentityChooseHeadSize(ch, size);
     }
 
     // Gender and race from the character's own values, which only change when the
@@ -875,9 +1092,199 @@ static void PollIdentity(int ch, const Appearance& look, const Appearance* own)
         IdentityChoose(ch, wantGender, wantRace);
 }
 
+// Save to and Load. At the barber a list puts an option on as soon as it is
+// browsed. Load puts the slot's look on the barber's copy once the list rests
+// on it, so it shows as any choice does, and the barber's own Save keeps it: the
+// barber saves what its copy has (the Face Details rows, which no list shows,
+// come through). Back to none, or an empty slot, is the look from before. Save
+// to keeps the look in its slot once the barber is left with it confirmed: the
+// character's own row then holds the slot. A 9.1.29 test build put a slot on
+// the character as the barber closed: the save kept the barber's look, so the
+// barber and the shops showed the old one. Both lists start at none on each
+// copy and go back to none on the character, so a slot can be picked again.
+static const DWORD PRESET_REST_MS = 700;      // the Load list on a slot this long
+static const DWORD PRESET_CONFIRM_MS = 5000;  // after the copy: the character has its look
+
+struct PresetPick
+{
+    uintptr_t copy;         // the barber's copy this is for
+    int load, loaded;       // the slot the Load list is on; the one put on the copy
+    DWORD loadAt;           // since when the list is on it
+    bool put;               // a slot was put on this copy
+    Appearance before;      // the copy's look before
+    int save;               // the slot Save to is on
+    DWORD copySeen;         // the copy last seen
+};
+
+static PresetPick g_picks[CHARACTER_COUNT];
+
+static void PresetListsBack(uintptr_t controller)
+{
+    Appearance none = {};
+    AppearanceMask mask = {};
+    mask.decoration[BARBER_PRESET_SAVE_ROW] = mask.decoration[BARBER_PRESET_LOAD_ROW] = true;
+    GameBarberApplyLook(controller, none, mask);
+}
+
+static void PollPresets(int ch, const Appearance& look, uintptr_t controller, bool preview)
+{
+    PresetPick& p = g_picks[ch];
+    int save = look.decoration[BARBER_PRESET_SAVE_ROW], load = look.decoration[BARBER_PRESET_LOAD_ROW];
+    DWORD now = GetTickCount();
+
+    if (!controller)
+        return;
+
+    if (!preview)
+    {
+        // The barber left: confirmed if the character has the copy's slot now.
+        if (p.save && save == p.save)
+        {
+            PresetSave(ch, save, look);
+            p.save = 0;
+        }
+        else if (p.save && now - p.copySeen > PRESET_CONFIRM_MS)
+            p.save = 0;
+
+        p.copy = 0;
+
+        if (save || load)
+            PresetListsBack(controller);
+
+        return;
+    }
+
+    p.copySeen = now;
+
+    // A new copy: what its lists hold is an earlier visit's, set back to none
+    // (taken as done until they are).
+    if (p.copy != controller)
+    {
+        p.copy = controller;
+        p.load = p.loaded = load;
+        p.loadAt = now;
+        p.put = false;
+        p.save = 0;
+
+        if (save || load)
+            PresetListsBack(controller);
+
+        return;
+    }
+
+    p.save = save >= 1 && save <= PRESET_SLOTS ? save : 0;
+
+    if (load != p.load)
+    {
+        p.load = load;
+        p.loadAt = now;
+    }
+
+    if (p.load == p.loaded || now - p.loadAt < PRESET_REST_MS)
+        return;
+
+    Appearance apply = {};
+    AppearanceMask mask = {};
+
+    if (p.load >= 1 && p.load <= PRESET_SLOTS && PresetLoad(ch, p.load, &apply, &mask))
+    {
+        if (!p.put)
+            p.before = look;
+
+        p.put = true;
+        GameBarberApplyLook(controller, apply, mask);
+    }
+    else if (p.put)
+    {
+        PresetParts(&mask);
+        GameBarberApplyLook(controller, p.before, mask);
+        p.put = false;
+        Log("presets: %S's look from before the presets back on the barber's copy", CHARACTER_NAMES[ch]);
+    }
+
+    p.loaded = p.load;
+}
+
+static bool ArmorKeyReady();
+
+// The key guide's "Headgear On/Off" (UI_BarberShop_ToggleHelm, English) reads
+// "Headgear/Armor", as G hides the armor too: the game's text in memory written
+// over once its string table is there, at the same length (the space keeps it),
+// as bytes and as wide text. Other languages keep the game's words.
+static const char HEADGEAR_TEXT[] = "Headgear On/Off", ARMOR_TEXT[] = "Headgear/Armor ";
+static const wchar_t HEADGEAR_WIDE[] = L"Headgear On/Off", ARMOR_WIDE[] = L"Headgear/Armor ";
+static_assert(sizeof(HEADGEAR_TEXT) == sizeof(ARMOR_TEXT), "the label keeps its length");
+
+static int RelabelRegion(uint8_t* at, size_t size)
+{
+    int n = 0;
+
+    __try
+    {
+        const size_t narrow = sizeof(HEADGEAR_TEXT) - 1, wide = sizeof(HEADGEAR_WIDE) - sizeof(wchar_t);
+        uint8_t* end = at + size;
+
+        for (uint8_t* p = at; (p = (uint8_t*)memchr(p, 'H', end - p)) != NULL; ++p)
+        {
+            if ((size_t)(end - p) >= narrow && memcmp(p, HEADGEAR_TEXT, narrow) == 0)
+            {
+                memcpy(p, ARMOR_TEXT, narrow);
+                ++n;
+            }
+            else if ((size_t)(end - p) >= wide && memcmp(p, HEADGEAR_WIDE, wide) == 0)
+            {
+                memcpy(p, ARMOR_WIDE, wide);
+                ++n;
+            }
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+    }
+
+    return n;
+}
+
+static DWORD WINAPI RelabelHeadgear(LPVOID)
+{
+    MEMORY_BASIC_INFORMATION mbi;
+    uintptr_t address = 0x10000;
+    DWORD started = GetTickCount();
+    int places = 0;
+
+    while (VirtualQuery((LPCVOID)address, &mbi, sizeof(mbi)))
+    {
+        uintptr_t next = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+
+        if (mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE && mbi.Protect == PAGE_READWRITE)
+            places += RelabelRegion((uint8_t*)mbi.BaseAddress, mbi.RegionSize);
+
+        if (next <= address)
+            break;
+
+        address = next;
+    }
+
+    Log("barber tabs: the key guide's Headgear On/Off reads Headgear/Armor (%d place(s), %lu ms)", places, GetTickCount() - started);
+    return 0;
+}
+
 void BarberTabsPoll()
 {
     static LONG s_writes[CHARACTER_COUNT] = {};
+
+    // Once a save is loaded (the string table long there), before a barber is opened.
+    static bool s_relabelled = false;
+    Appearance any;
+
+    if (!s_relabelled && ArmorKeyReady() && (GameReadAppearance(CHAR_KLIFF, &any) || GameReadAppearance(CHAR_DAMIANE, &any) ||
+                                              GameReadAppearance(CHAR_OONGKA, &any)))
+    {
+        s_relabelled = true;
+
+        if (HANDLE thread = CreateThread(NULL, 0, RelabelHeadgear, NULL, 0, NULL))
+            CloseHandle(thread);
+    }
 
     uintptr_t skin = (uintptr_t)g_skinController;
 
@@ -892,8 +1299,15 @@ void BarberTabsPoll()
         Appearance look;
         uintptr_t controller = 0;
         bool preview = false;
+        bool have = GameBarberLook(ch, &look, &controller, &preview);
 
-        if (!GameBarberLook(ch, &look, &controller, &preview))
+        // No barber copy of the character (the barber closed, a load, a boss trial): the
+        // game's own lists back. Not in the first seconds after the barber built its parts
+        // (its copy is seen a moment later).
+        if ((!have || !preview) && (LONG)(GetTickCount() - (DWORD)g_partsBuiltAt) > 3000)
+            RestoreWhatFits(ch);
+
+        if (!have)
             continue;
 
         bool unset = GameBarberShapesUnset(look);
@@ -906,25 +1320,41 @@ void BarberTabsPoll()
                 FaceSetValue(ch, i, shape);
         }
 
-        for (int i = 0; i < BodySliderCount() && i < BARBER_BODY_ROWS; ++i)
+        // The later rows all at 0: a save from before them, the middle (as
+        // game.cpp sets them a moment later). Read as -100 meanwhile, they were
+        // baked into the body files at a load: a very thin body.
+        int laterZero = 0;
+
+        for (int i = 0; i < BARBER_BODY_MORE_ROWS; ++i)
+            laterZero += look.decoration[BARBER_BODY_MORE_ROW + i] == 0;
+
+        for (int i = 0; i < BodySliderCount() && i < BARBER_BODY_ROWS + BARBER_BODY_MORE_ROWS; ++i)
         {
-            int shape = ShapeValue(look.decoration[BARBER_SHAPE_ROW + BARBER_FACE_ROWS + i], unset);
+            bool rowUnset = i < BARBER_BODY_ROWS ? unset : laterZero == BARBER_BODY_MORE_ROWS;
+            int shape = ShapeValue(look.decoration[BarberBodyRow(i)], rowUnset);
 
             if (BodyValue(ch, i) != shape)
                 BodySetValue(ch, i, shape);
         }
 
         PollEyes(ch, look, controller, preview);
+        if (PRESETS_ON)
+            PollPresets(ch, look, controller, preview);
 
         // Only the character's own: the barber's copy may yet be cancelled.
         Appearance own;
         bool haveOwn = GameReadAppearance(ch, &own);
         PollIdentity(ch, look, haveOwn ? &own : NULL);
 
+        // Follows the look on the screen (underwear.cpp shows it).
+        IdentityChooseHideUnderwear(ch, look.decoration[BARBER_UNDERWEAR_ROW] == 1);
+
         if (haveOwn && own.mesh[MESH_HEAD] != MESH_NONE)
             IdentityKeepHead(ch, own.mesh[MESH_HEAD]);
 
-        ShowWhatFits(controller);
+        // The barber's lists: only on its copy (see RestoreWhatFits).
+        if (preview)
+            ShowWhatFits(controller);
 
         // Shapes written: the barber's copy shows them after a rebuild (the
         // character's own is refreshed by faceshape.cpp).
@@ -940,6 +1370,148 @@ void BarberTabsPoll()
     }
 }
 
+// ---------------------------------------------------------------------------
+// G at the barber, its Headgear On/Off, also hides the armor: the headgear off
+// (the game's), then all armor off (the plugin's), then everything on again.
+// The barber keeps the headgear's state at +0x378 (1 hidden; G flips it); its
+// equipment on/off (rva 1133A60: rcx the barber, dl 1 its equipment shown)
+// shows the equipment again as a tab changes, so the armor is hidden again
+// after it. Only on the barber's copy: never kept in the save.
+// ---------------------------------------------------------------------------
+
+static const uintptr_t EQUIPMENT_ON_OFF = 0x11E5770;
+static const unsigned char EQUIPMENT_ON_OFF_START[] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x48, 0x89, 0x7C, 0x24, 0x18, 0x55 };
+static const size_t BARBER_HEADGEAR = 0x378;
+
+typedef void(__fastcall* EquipmentOnOffFn)(uintptr_t, uint8_t);
+static EquipmentOnOffFn g_equipmentOnOff = NULL;
+
+static uintptr_t g_armorCopy = 0;                   // the copy they are on
+static int g_armorStep = 0;                         // 0 everything on, 1 the headgear off, 2 all armor off
+static uint8_t g_armorHeadgear = 0;                 // the barber's headgear state as last seen
+static bool g_armorHidden = false;                  // all armor hidden on the copy
+
+static void __fastcall HookedEquipmentOnOff(uintptr_t barber, uint8_t shown)
+{
+    g_equipmentOnOff(barber, shown);
+
+    // The game shows its equipment again: the armor off once more, only on the
+    // copy it was hidden on (as the barber closes it may show the character,
+    // whose armor is never touched).
+    if (g_armorHidden && barber == g_armorSelf && g_controllerOf)
+    {
+        __try
+        {
+            uintptr_t controller = g_controllerOf(barber);
+            uintptr_t visual = controller == g_armorCopy ? BarberVisualFor(controller) : 0;
+
+            if (visual)
+                ArmorPublish(visual, true, ARMOR_ALL);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+        }
+    }
+}
+
+void BarberArmorUpdate(uintptr_t controller, bool preview)
+{
+    uintptr_t self = g_barberSelf;
+
+    if (!preview || !self || !g_controllerOf || !g_equipmentOnOff)
+        return;
+
+    uint8_t headgear = 0;
+
+    // Never the character's own controller: only the barber's copy, which the
+    // game throws away when the barber closes (nothing of this is kept).
+    int ch = GameBarberCharacter(controller);
+
+    if (ch >= 0 && GameController(ch) == controller)
+        return;
+
+    __try
+    {
+        if (g_controllerOf(self) != controller)
+            return;
+
+        headgear = *(volatile uint8_t*)(self + BARBER_HEADGEAR);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return;
+    }
+
+    // A new visit starts from the game's headgear state; a new copy as built.
+    if (self != g_armorSelf)
+        g_armorStep = headgear ? 1 : 0;
+
+    if (self != g_armorSelf || controller != g_armorCopy)
+    {
+        g_armorSelf = self;
+        g_armorCopy = controller;
+        g_armorHeadgear = headgear;
+        g_armorHidden = false;
+    }
+
+    // G pressed: the next step. Into "all armor off" the game has just shown the
+    // headgear: its state is set back to hidden (the armor hides it), so the
+    // next G shows it again with everything else.
+    if (headgear != g_armorHeadgear)
+    {
+        g_armorStep = (g_armorStep + 1) % 3;
+
+        if (g_armorStep == 2 && !headgear)
+        {
+            *(volatile uint8_t*)(self + BARBER_HEADGEAR) = 1;
+            headgear = 1;
+        }
+
+        g_armorHeadgear = headgear;
+        Log("barber tabs: G - %s", g_armorStep == 2 ? "all armor off" : g_armorStep == 1 ? "headgear off" : "everything on");
+    }
+
+    bool hide = g_armorStep == 2;
+
+    if (hide == g_armorHidden)
+        return;
+
+    uintptr_t visual = BarberVisualFor(controller);
+
+    // Back on: the headgear too unless the game has it off.
+    if (visual && ArmorPublish(visual, hide, hide || !headgear ? ARMOR_ALL : ARMOR_REST))
+        g_armorHidden = hide;
+}
+
+// G hides the armor too (the equipment on/off is hooked).
+static bool ArmorKeyReady()
+{
+    return g_equipmentOnOff != NULL;
+}
+
+static void HookEquipment(uint8_t* base)
+{
+    bool known = false;
+
+    __try
+    {
+        known = CodeUsable(base + EQUIPMENT_ON_OFF, EQUIPMENT_ON_OFF_START, sizeof(EQUIPMENT_ON_OFF_START), "barber tabs (equipment on/off)");
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+    }
+
+    if (!known || MH_CreateHook(base + EQUIPMENT_ON_OFF, (void*)&HookedEquipmentOnOff, (void**)&g_equipmentOnOff) != MH_OK ||
+        MH_EnableHook(base + EQUIPMENT_ON_OFF) != MH_OK)
+    {
+        g_equipmentOnOff = NULL;
+        Log("barber tabs: the equipment on/off was not found - G keeps to the headgear");
+        return;
+    }
+
+    Log("barber tabs: G also hides the armor");
+}
+
 void BarberTabsInit()
 {
     uint8_t* base = (uint8_t*)GetModuleHandleW(NULL);
@@ -951,18 +1523,26 @@ void BarberTabsInit()
         return;
     }
 
-    __try
+    // The rows the tabs' sliders write to must be the ones the game loads (another mod's
+    // row file, or an outdated one merged in, takes them away - see PackageFilesCheck).
+    if (!PackageBarberRowsOk())
     {
-        if (memcmp(base + SET_VALUE, SET_VALUE_START, sizeof(SET_VALUE_START)) != 0 || memcmp(base + BUILD_PARTS, BUILD_START, sizeof(BUILD_START)) != 0 || memcmp(base + SET_MESH, SET_MESH_START, sizeof(SET_MESH_START)) != 0 ||
-            memcmp(base + TITLE_OBJECT, TITLE_START, sizeof(TITLE_START)) != 0 || memcmp(base + SUB_CTOR, SUB_CTOR_START, sizeof(SUB_CTOR_START)) != 0 ||
-            memcmp(base + RECORD_CTOR, RECORD_CTOR_START, sizeof(RECORD_CTOR_START)) != 0)
-        {
-            Log("barber tabs: the game's code is not as expected - the barber keeps its own parts");
-            return;
-        }
+        Log("barber tabs: the package's appearance rows are not the ones the game loads - the barber keeps its own parts");
+        return;
     }
-    __except (EXCEPTION_EXECUTE_HANDLER)
+
+    // Each as it is, or with another plugin's hook on it (an appearance mod hooking the
+    // value setter took all the tabs away before): hooked on top, or called as it is.
+    bool setValue = CodeUsable(base + SET_VALUE, SET_VALUE_START, sizeof(SET_VALUE_START), "barber tabs (the value setter)");
+    bool buildParts = CodeUsable(base + BUILD_PARTS, BUILD_START, sizeof(BUILD_START), "barber tabs (the parts builder)");
+    bool setMesh = CodeUsable(base + SET_MESH, SET_MESH_START, sizeof(SET_MESH_START), "barber tabs (the mesh setter)");
+    bool title = CodeUsable(base + TITLE_OBJECT, TITLE_START, sizeof(TITLE_START), "barber tabs (the title lookup)");
+    bool subCtor = CodeUsable(base + SUB_CTOR, SUB_CTOR_START, sizeof(SUB_CTOR_START), "barber tabs (a sub tab)");
+    bool recordCtor = CodeUsable(base + RECORD_CTOR, RECORD_CTOR_START, sizeof(RECORD_CTOR_START), "barber tabs (a record)");
+
+    if (!setValue || !buildParts || !setMesh || !title || !subCtor || !recordCtor)
     {
+        Log("barber tabs: the game's code is not as expected - the barber keeps its own parts");
         return;
     }
 
@@ -988,21 +1568,27 @@ void BarberTabsInit()
 
     MH_STATUS init = MH_Initialize();
 
+    // All four made first, then switched on: the parts builder without the title lookup
+    // would add tabs whose titles the game cannot find. The title lookup goes first.
     if ((init != MH_OK && init != MH_ERROR_ALREADY_INITIALIZED) ||
         MH_CreateHook(base + BUILD_PARTS, (void*)&HookedBuildParts, (void**)&g_buildParts) != MH_OK ||
-        MH_EnableHook(base + BUILD_PARTS) != MH_OK ||
         MH_CreateHook(base + SET_MESH, (void*)&HookedSetMesh, (void**)&g_setMesh) != MH_OK ||
-        MH_EnableHook(base + SET_MESH) != MH_OK ||
         MH_CreateHook(base + TITLE_OBJECT, (void*)&HookedTitle, (void**)&g_title) != MH_OK ||
-        MH_EnableHook(base + TITLE_OBJECT) != MH_OK ||
-        MH_CreateHook(base + SET_VALUE, (void*)&HookedSetValue, (void**)&g_setValue) != MH_OK ||
-        MH_EnableHook(base + SET_VALUE) != MH_OK)
+        MH_CreateHook(base + SET_VALUE, (void*)&HookedSetValue, (void**)&g_setValue) != MH_OK)
     {
         Log("barber tabs: could not hook the parts");
         return;
     }
 
+    if (MH_EnableHook(base + TITLE_OBJECT) != MH_OK || MH_EnableHook(base + SET_VALUE) != MH_OK || MH_EnableHook(base + SET_MESH) != MH_OK ||
+        MH_EnableHook(base + BUILD_PARTS) != MH_OK)
+    {
+        Log("barber tabs: could not switch the hooks on - the barber may keep its own parts");
+        return;
+    }
+
     Log("barber tabs: on");
+    HookEquipment(base);
 }
 
 #endif

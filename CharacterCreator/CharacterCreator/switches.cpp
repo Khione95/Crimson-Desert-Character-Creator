@@ -2,6 +2,9 @@
 #include "switches.h"
 #include "log.h"
 
+#include <ctype.h>
+#include <string.h>
+
 static char g_disabled[512] = { 0 };
 
 void SwitchesLoad(const char* folder)
@@ -22,7 +25,20 @@ void SwitchesLoad(const char* folder)
     Log("disable.txt: %s", g_disabled);
 }
 
+// Whole words only: "parttable" also turned off "table" (the gender table),
+// "lipsynclog" lip sync.
 bool PartDisabled(const char* part)
 {
-    return strstr(g_disabled, part) != NULL;
+    size_t length = strlen(part);
+
+    for (const char* at = strstr(g_disabled, part); at; at = strstr(at + 1, part))
+    {
+        bool start = at == g_disabled || !isalnum((unsigned char)at[-1]);
+        bool end = !isalnum((unsigned char)at[length]);
+
+        if (start && end)
+            return true;
+    }
+
+    return false;
 }

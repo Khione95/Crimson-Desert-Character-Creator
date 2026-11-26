@@ -1,0 +1,46 @@
+[size=5][b]Female Armor Module[/b][/size]
+Men's armor on a woman becomes a real women's armor from the game, chosen to look like the original, with item icons to match.
+
+[size=4][b]Features[/b][/size]
+• [b]Full coverage:[/b] armor, gloves, boots, helmets, masks, necklaces and many cloaks, DLC gear included.
+• [b]True women's versions first:[/b] if the game has a women's version of a piece, women wear that one.
+• [b]Matching sets:[/b] when a chest changes to a women's armor, its gloves, boots and helmet come from that same set wherever it has them.
+• [b]Dyeable:[/b] the armors women wear can now be dyed, including NPC armors the game never made dyeable.
+• [b]Wear your own cloak:[/b] armors with a built-in cloak have it hidden, so any cloak can go over them. No separate Cloak Remover needed anymore.
+• [b]New icons:[/b] items show the armor women actually wear.
+
+[size=4][b]Requirements[/b][/size]
+• [url=https://www.nexusmods.com/crimsondesert/mods/633]Definitive Mod Manager (DMM)[/url] 4.5 or newer
+• [url=https://www.nexusmods.com/crimsondesert/mods/837]Character Creator[/url] 9.1.25 or newer. Without Character Creator, also install the optional file [i]Female Armor Module - Hide Cloaks Without CC[/i].
+
+[size=4][b]Female Armor Module or Female Armor Fit?[/b][/size]
+Use [b]one or the other, never both[/b]. They change the same armor pieces in different ways:
+• [b]Female Armor Module[/b] (this mod) swaps men's armor for different women's armor from the game.
+• [b]Female Armor Fit[/b] keeps the men's armor designs and reshapes them for a woman's body.
+
+[size=4][b]Installation[/b][/size]
+1. Remove any older version of this mod and Cloak Remover, and disable Female Armor Fit and Female Armor Fit Dyes.
+2. Drag the zip into the [i]Mods[/i] tab of DMM.
+3. Enable both [i]Female Armor Module[/i] and [i]Female Armor Module Dyes[/i].
+4. Click [b]Mount Mods[/b] and launch the game.
+
+[size=4][b]Good to know[/b][/size]
+• There are fewer women's armors than men's, so some outfits are used more than once.
+• Armors the game never made dyeable may list more dye parts than you'd expect, or a part that changes little.
+• Icons belong to the item, so men see the women's icons too. Men still wear the original armor.
+• Novelty helmets (pumpkin, rabbit, animal heads and the like) and cloaks with no close match stay as they are. So do cloaks that open and close.
+• A helmet changed to a women's version may clip a little with some cloaks.
+• After a game update, if something looks wrong, disable the mod until an updated version is out.
+
+[size=4][b]Changelog[/b][/size]
+[b]3.1[/b]
+• The armors women wear can now be dyed, through the new Female Armor Module Dyes mod in the download. Enable it too.
+• Fixed armors that didn't swap because the game gave a woman another version of the item, such as Martial Monk's Cloth Robe.
+
+[b]3.0[/b]
+• Rebuilt for the current game: the old version no longer worked after the October 2026 updates.
+• One download instead of three.
+• Now covers all armor, DLC gear included, with true women's versions first and whole sets kept together.
+• New icons for the new swaps.
+• Built-in cloaks are hidden and no longer block wearing a cloak, with no separate Cloak Remover.
+• Fixed a chest that turned into boots, and swaps that had stopped working because items changed in the game.

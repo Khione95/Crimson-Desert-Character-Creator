@@ -1,4 +1,4 @@
-Character Creator Enhanced - Anywhere 9.1.20 - Crimson Desert
+Character Creator Enhanced - Anywhere 9.1.43 - Crimson Desert
 by Khione
 
 An in-game appearance editor for Kliff, Damiane and Oongka. Open it anywhere,
@@ -51,6 +51,8 @@ CONTROLS
   Shift             steps of 10 on sliders
   R                 camera: whole body / face (the character stands left of
                     the panel; the mouse turns the camera)
+  G                 armor: the headgear off, then all armor off, then
+                    everything on again (only while the editor is open)
   X                 reset the sliders on a Face or Body Shape page
   Shift+X           reset the character's whole look (Esc undoes it; gender
                     and race stay)
@@ -69,6 +71,7 @@ WHAT YOU CAN CHANGE
                    with his own animations (crow wings, two-handed swords)
   Body             body shape, skin colour (with extra skin tones), skin shine
   Height           -20% to +20% (previewed live, exact after a restart)
+  Head size        -20% to +20%, the same way
   Head             every head of the character's gender, from all races
   Face Details     mix features of a second head into the chosen one
   Face Shape       24 sliders: face and jaw width, cheekbones, chin, nose,
@@ -76,20 +79,40 @@ WHAT YOU CAN CHANGE
                    brows, ears (on any head; only your character's face
                    changes, not NPCs'; a new head starts unsculpted; X resets
                    a Face or Body Shape page)
-  Body Shape       19 sliders with their own bones for men and women: chest
-                   or bust (size, shape, sides), shoulders, upper arms, biceps,
-                   triceps, forearms, neck, waist, belly, hips, glutes, thighs,
-                   quads, outer and inner thighs, calves (clothes and armor
-                   follow; a few bodies in the list have no shape to change)
+  Body Shape       22 sliders made from the game's own body types, for men
+                   and women: weight and muscle for the whole body, chest or
+                   bust (size, shape, sides), upper chest, shoulders, back,
+                   upper arms, biceps, triceps, forearms, neck, waist, belly,
+                   hips, glutes, thighs, quads, outer and inner thighs, calves
+                   (clothes and armor follow; a few bodies in the list have no
+                   shape to change)
   Hair             every style of every race and gender, colour, length, shine
   Beard            every beard, for everyone (with "None"), colour, length
   Eyebrow          colour, length
   Eyelashes        colour, opacity
   Makeup           lips, eyeliner, eyeshadow, blush, highlighter, contour
-  Face / Body Tattoo   type, colour, opacity, position, rotation, size
+  Face / Body Tattoo   all of the game's (36 face, with freckles, and 66
+                   body), colour, opacity, position, rotation, size
   Eye Colour       21 iris colours, iris tint, brightness and size, pupil size
   Scars            face and body: type, colour, opacity, position, size
   Paint & Dirt     face and body: type, colour, opacity, position, size
+  Presets          10 slots for each race and gender, shared by the three
+                   characters and with the Barber edition (see PRESETS)
+
+
+PRESETS
+-------
+The Presets tab, the last one, has two pages:
+  Load      shows a slot's whole look a moment after you stop on it; None
+            takes it back to the look from before. Space keeps it, Esc
+            cancels it with everything else.
+  Save to   pick a slot, then press Space (or the editor's F key): your look
+            is kept in that slot as the editor closes. Browsing the page saves
+            nothing, nor does Esc.
+Each race and gender has its own 10 slots, shared by Kliff, Damiane and
+Oongka and with the Barber edition: a slot only loads for a character of that
+race and gender. Gender and race are not part of a preset. The files are in
+<game>\bin64\CharacterCreator\presets.
 
 
 FEMALE ARMOR FIT (OPTIONAL, SEPARATE DOWNLOAD)
@@ -109,9 +132,15 @@ GOOD TO KNOW
   the main menu if you like), then restart the game - a reminder appears when
   you close the editor. Body, head and hair are switched to ones that fit
   automatically.
+- Underwear (its own tab at the bottom) can be turned off, for each character.
+  Other mods that change underwear are not needed for it.
 - Height shows at once as a preview, but until you restart, arms and shoulders
   look off while moving. After the restart the character is built at that
   height and moves normally.
+- Camera: in play and at the barber it frames every gender, race and height as
+  it frames default Kliff, and follows the height slider at once. If another mod
+  handles the camera's height, add CameraHeight = 0 under [Fixes] in
+  <game>\bin64\CharacterCreator.ini and restart the game.
 - Heads of other races were made for their own race's body, so some may not
   sit perfectly at the neck.
 - Lip sync: a character played as the other gender keeps their own mouth
@@ -126,9 +155,16 @@ GOOD TO KNOW
   the left for her own moves. Both are sevnupp's fixes (Female Longsword Fix,
   nexusmods.com/crimsondesert/mods/3477) - thank you! TwoHandGrip = 0 under
   [Fixes] switches the grip fix off (e.g. while using sevnupp's mod).
-- Eye colour changes at once: the head is swapped for about a second while
-  the eyes reload. Each character has their own copy of the heads and eyes, so
-  NPCs keep their own eye colour.
+- Heeled boots as a woman: her feet stay on the ground. Her heel offsets are
+  built again a moment after each load. The idea is AerowynX's, from Heroine of
+  Pywel (nexusmods.com/crimsondesert/mods/3724) - thank you! HeelFix = 0 under
+  [Fixes] switches it off.
+- Eye colour changes at once: the face reloads with the new eyes in about a
+  second (its makeup and skin colour drop away for a moment and come back).
+  Each character has their own copy of the heads and eyes, so NPCs keep their
+  own eye colour.
+- After changing Body Shape the body can look a little unsteady while moving.
+  Save and load that save again (no restart needed) and it is steady.
 - A character the game has not given colours yet (Oongka early in the story,
   anyone who never visited a barber) gets them from the mod the first time you
   open the editor for them; colours and tattoos work a moment later. A barber
@@ -139,9 +175,11 @@ GOOD TO KNOW
 - Your choices are kept in <game>\bin64\CharacterCreator: profile*.txt (looks),
   eyes*.txt (eye colours) and identity*.txt (gender, race and height). Delete them to
   go back to the game's own looks.
-- Uninstalling: saves remember body, head, hair and beard by their number in
-  the mod's lists. Without the mod, a character may pick up a different one;
-  a barber visit sets it again.
+- Uninstalling: the game loads a save made with the mod, and its barber opens,
+  without it. Saves remember body, head, hair, beard, tattoos and makeup by
+  their number in the mod's lists, which are longer than the game's. To be
+  safe, first set each of them to its first option in the editor: every list
+  in the game has it. Then choose your look again at the game's own barber.
 - CharacterCreator.asi disappeared or flagged as a virus? Your antivirus
   removed it by mistake - a plugin that hooks into the game looks suspicious
   to them. Restore it (Windows Security > Virus & threat protection >
@@ -152,6 +190,30 @@ GOOD TO KNOW
   Exclusions > Add an exclusion > Folder.)
 
 
+OTHER MODS
+----------
+Character Creator replaces some of the game's own files, and the game takes
+only one mod's version of a file. A mod that replaces the same file does not
+work together with it:
+- hair, face and "NPC hairs for the player" mods that replace the characters'
+  option lists (meshparam_example_kliff / damian / oongka.xml). With theirs
+  loaded, Character Creator's options are not there and it leaves that
+  character alone;
+- tattoo, makeup and colour mods that replace the texture or colour palette
+  (customizationtexturepalette.xml, customizationcolorpalette.xml);
+- cloak and weapon place mods that replace the player's description or part
+  definition files (characterdescription\phm_description_player_*.xml,
+  characterpartdefinition.xml): Hide underwear may stop working;
+- combat animation mods that replace twohandsword_upper.paac: the women's
+  two-handed sword dodge is theirs or this mod's, not both.
+The log says which: its lines starting with "files:" name each of the mod's
+files that comes from another mod, and "other plugin:" lists the other .asi
+plugins in the game. Other plugins hooking the same game functions are fine:
+the mod works on top of them (the log names them).
+Keep one copy of the plugin only: delete older "Character Creator*.asi" files
+from <game>\bin64.
+
+
 PROBLEMS
 --------
 Please include <game>\bin64\CharacterCreator\CharacterCreator.log with a bug
@@ -160,6 +222,8 @@ file called disable.txt in that folder (this switches the editor panel off).
 If the game crashes a few seconds after a character appears (right after the
 log says "head from the load, without its face shape - rebuilding it"), write
 "faceshape" into disable.txt: the face shape fix (a quick head swap) is skipped.
+If the game crashes while a save loads, write "prebuild" there: the look is
+then fitted after the game has built the character, as before 9.1.39.
 
 
 CREDITS

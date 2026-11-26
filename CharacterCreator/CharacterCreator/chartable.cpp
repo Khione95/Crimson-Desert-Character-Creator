@@ -5,10 +5,39 @@
 
 #include <string.h>
 
+#include "MinHook.h"
+
 // The CharacterInfoManager (its vtable and the game's pointer to it come from
-// addresses.h) and its layout:
-//   +0x08 u32  number of characters
-//   +0x58      pointer to an array of pointers to the entries
+// addresses.h) and its layout since the game update of 2026-11-26 (the game's own
+// lookup is rva 3EA690 on build 6B07E5E9):
+//   +0x18      pointer to the characters' slots, 0x30 bytes each: +0x00 u32 key,
+//              +0x08 the name (string object -> text), +0x10 / +0x14 where the
+//              entry is in the game's files, +0x20 pointer to the entry, +0x28 the
+//              time the game may let it go
+//   +0x20 u32  number of characters
+// The entries are made only when the game asks for one (the lookup below, which
+// keeps it 30 s after each time it is asked for), and let go again by the manager's
+// update once that time is past: a value written into an entry lasts only until
+// the game makes it again. So entries are asked for through the game's own lookup
+// (an entry it gives stays for 30 s), and the loader is hooked to set the values
+// again in every entry the game makes (CharTableHookLoader). The entry starts with
+// u32 key, u32 index; its name is no longer in it.
+// (2026-11-13 to 2026-11-19: +0x20 the slots of 0x18 bytes, the entry at +0x08,
+// +0x28 the number; the name at entry+0. Before: +0x08 the number, +0x58 an array
+// of entry pointers.)
+static const size_t MANAGER_SLOTS = 0x18, MANAGER_COUNT = 0x20, SLOT_SIZE = 0x30, SLOT_NAME = 0x08, SLOT_ENTRY = 0x20;
+
+// The game's lookup (manager, index) -> the entry, made if it is not there (NULL if
+// the game cannot yet), and the loader it calls: the only code that makes an entry,
+// (manager, status, index) -> status, 0 = made. Build 6B07E5E9.
+static const uintptr_t LOOKUP = 0x3EA690, LOADER = 0x3EC780;
+static const unsigned char LOOKUP_START[] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20, 0x57 };
+static const unsigned char LOADER_START[] = { 0x48, 0x89, 0x5C, 0x24, 0x10, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57 };
+typedef void*(__fastcall* LookupFn)(uintptr_t manager, uint32_t index);
+typedef int*(__fastcall* LoaderFn)(uintptr_t manager, int* status, uint16_t index);
+static LookupFn g_lookup = NULL;
+static LoaderFn g_loader = NULL;
+static CharTableLoadedFn g_onLoaded = NULL;
 
 static uintptr_t g_manager = 0;
 static uintptr_t g_entries = 0;
@@ -40,14 +69,86 @@ static bool SafeWrite(uintptr_t address, const void* data, size_t size)
     }
 }
 
+static uintptr_t Lookup(uintptr_t manager, int index)
+{
+    __try
+    {
+        return (uintptr_t)g_lookup(manager, (uint32_t)index);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return 0;
+    }
+}
+
+// The entry, through the game's lookup: made if the game has let it go, and kept
+// for 30 s from now. (Without the lookup: as it is now, if there.)
 static uintptr_t Entry(int index)
 {
     uint64_t p = 0;
 
-    if (index < 0 || index >= g_count || !SafeRead(g_entries + index * 8, &p, 8))
+    if (index < 0 || index >= g_count || !g_manager)
+        return 0;
+
+    if (g_lookup)
+        return Lookup(g_manager, index);
+
+    if (!SafeRead(g_entries + (size_t)index * SLOT_SIZE + SLOT_ENTRY, &p, 8))
         return 0;
 
     return (uintptr_t)p;
+}
+
+static int* __fastcall HookedLoader(uintptr_t manager, int* status, uint16_t index)
+{
+    int* result = g_loader(manager, status, index);
+    uint64_t slots = 0, entry = 0;
+
+    if (result && *result == 0 && manager && manager == g_manager && g_onLoaded &&
+        SafeRead(manager + MANAGER_SLOTS, &slots, 8) && slots &&
+        SafeRead((uintptr_t)slots + (size_t)index * SLOT_SIZE + SLOT_ENTRY, &entry, 8) && entry)
+        g_onLoaded(index, (uintptr_t)entry);
+
+    return result;
+}
+
+void CharTableHookLoader(CharTableLoadedFn onLoaded)
+{
+    uint8_t* base = (uint8_t*)GetModuleHandleA(NULL);
+
+    if (!AddressesKnownBuild())
+    {
+        Log("character table: another game build - entries are read as the game has them");
+        return;
+    }
+
+    if (CodeUsable(base + LOOKUP, LOOKUP_START, sizeof(LOOKUP_START), "character table (the lookup)"))
+        g_lookup = (LookupFn)(base + LOOKUP);
+
+    if (!CodeUsable(base + LOADER, LOADER_START, sizeof(LOADER_START), "character table (the loader)"))
+    {
+        Log("character table: the loader is not as expected - values last until the game makes an entry again");
+        return;
+    }
+
+    MH_STATUS init = MH_Initialize();
+    g_onLoaded = onLoaded;
+
+    if ((init != MH_OK && init != MH_ERROR_ALREADY_INITIALIZED) ||
+        MH_CreateHook(base + LOADER, (void*)&HookedLoader, (void**)&g_loader) != MH_OK ||
+        MH_EnableHook(base + LOADER) != MH_OK)
+    {
+        Log("character table: could not hook the loader");
+        return;
+    }
+
+    Log("character table: entries asked for through the game's lookup%s; the values set again in each entry the game makes",
+        g_lookup ? "" : " (not usable: read as they are)");
+}
+
+bool CharTableWriteEntry(uintptr_t entry, size_t offset, const void* data, size_t size)
+{
+    return entry && SafeWrite(entry + offset, data, size);
 }
 
 uintptr_t CharTableEntry(int index)
@@ -55,15 +156,15 @@ uintptr_t CharTableEntry(int index)
     return Entry(index);
 }
 
-// The name is reached through two pointers: entry+0 -> string object -> text
-// (entry+8 before the 2026-10-30 update).
+// The name is reached through two pointers: slot+8 -> string object -> text, so
+// it is known without the entry (entry+0 from the 2026-10-30 update to 2026-11-19,
+// entry+8 before).
 bool CharTableName(int index, char* out, size_t size)
 {
-    uintptr_t e = Entry(index);
     uint64_t object = 0, text = 0;
 
-    if (!e || !SafeRead(e, &object, 8) || !object || !SafeRead((uintptr_t)object, &text, 8) ||
-        !text || !SafeRead((uintptr_t)text, out, size - 1))
+    if (index < 0 || index >= g_count || !SafeRead(g_entries + (size_t)index * SLOT_SIZE + SLOT_NAME, &object, 8) ||
+        !object || !SafeRead((uintptr_t)object, &text, 8) || !text || !SafeRead((uintptr_t)text, out, size - 1))
         return false;
 
     out[size - 1] = 0;
@@ -89,8 +190,8 @@ static bool Accept(uintptr_t manager)
     uint32_t count = 0;
     uint64_t entries = 0;
 
-    if (!SafeRead(manager + 0x08, &count, 4) || count < 100 || count > 100000 ||
-        !SafeRead(manager + 0x58, &entries, 8) || !entries)
+    if (!SafeRead(manager + MANAGER_COUNT, &count, 4) || count < 100 || count > 100000 ||
+        !SafeRead(manager + MANAGER_SLOTS, &entries, 8) || !entries)
         return false;
 
     g_manager = manager;
@@ -179,7 +280,8 @@ bool CharTableAvailable()
         uint32_t count = 0;
         uint64_t entries = 0;
 
-        if (SafeRead(g_manager + 0x08, &count, 4) && SafeRead(g_manager + 0x58, &entries, 8) && entries && count)
+        if (SafeRead(g_manager + MANAGER_COUNT, &count, 4) && SafeRead(g_manager + MANAGER_SLOTS, &entries, 8) && entries && count &&
+            count <= 100000)
         {
             g_entries = (uintptr_t)entries;
             g_count = (int)count;
