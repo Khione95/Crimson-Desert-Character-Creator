@@ -262,6 +262,41 @@ static void Fault(const char* where)
         Log("two-handed grip: unexpected game data in the %s - switched off", where);
 }
 
+// The first few times a character with the women's moves is in the two-handed
+// chart: whether it is the player and has the sword's two hands, so a log tells
+// why the grip does or does not work (a game update can move what it reads).
+static volatile LONG g_seen = 0;
+
+static void LogSeen(uintptr_t character, uintptr_t player)
+{
+    if (g_seen >= 3 || InterlockedIncrement(&g_seen) > 3)
+        return;
+
+    char path[128] = "none";
+    Grip g;
+    bool grip = false;
+
+    // Its own guard: a fault here must not switch the grip off (Fault).
+    __try
+    {
+        uintptr_t description = Ptr(character + 0x220);
+        uintptr_t name = description ? Ptr(description + 0x18) : 0;
+        const char* text = name ? (const char*)Ptr(name) : NULL;
+
+        if (text)
+            strncpy_s(path, text, _TRUNCATE);
+
+        grip = FindGrip(character, &g);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        strcpy_s(path, "unreadable");
+    }
+    Log("two-handed grip: a character with the women's moves in the two-handed chart - %s, description %s, %s",
+        !player ? "the player not found" : character == player ? "the player" : "not the player", path,
+        grip ? "the sword's two hands found" : "no left/right sword entries (the grip leaves this character alone)");
+}
+
 // The chart update: the player's sword to the hand the move needs.
 static void __stdcall OnCombat(Registers* r)
 {
@@ -271,6 +306,14 @@ static void __stdcall OnCombat(Registers* r)
     __try
     {
         uintptr_t player = Player();
+
+        if (g_seen < 3 && r->r15 && r->r14 && Ptr(r->r15 + 0x88) == r->r14)
+        {
+            uintptr_t action = Ptr(r->r14 + 0x18);
+
+            if (action && InTwoHandChart(action))
+                LogSeen(r->r15, player);
+        }
 
         if (!player || player != r->r15 || !r->r14 || Ptr(player + 0x88) != r->r14)
             return;

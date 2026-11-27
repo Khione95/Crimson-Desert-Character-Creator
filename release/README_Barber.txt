@@ -1,4 +1,4 @@
-Character Creator Enhanced - Barber 9.1.43 - Crimson Desert
+Character Creator Enhanced - Barber 9.1.44 - Crimson Desert
 by Khione
 
 Every option of Character Creator in the game's own barber screen, with the

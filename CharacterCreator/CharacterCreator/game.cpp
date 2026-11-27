@@ -314,9 +314,9 @@ static bool RenderContextReady(int* slotOut)
 // applied, and rebuilds are done, only once the clock has been seen running since
 // the last time it stood at 0.00 or was not there.
 //
-// The clock: the climate manager's ([world pointer + 8] -> +0x50 -> +0xF70), its
-// +0x100 an object whose virtual +0x100 gives the hour (as Seasons of Pywel reads
-// it). Without a clock on this game build (never a valid hour in the first 90 s),
+// The clock: the climate manager's ([world pointer + 8] -> +0x50 -> +0xF48; +0xF70
+// before the game update of 2026-11-26, rva 8807DA reads it), its +0x100 an object
+// whose virtual +0x100 gives the hour (as Seasons of Pywel reads it). Without a clock on this game build (never a valid hour in the first 90 s),
 // the look is applied as before, by the timers alone.
 //
 // The game stops its clock in places (story scenes with a fixed time of day, a
@@ -327,7 +327,7 @@ static bool RenderContextReady(int* slotOut)
 // the world's hour for some seconds before the clock runs (12 s measured).
 // ---------------------------------------------------------------------------
 
-static const size_t WORLD_TO_ROOT = 0x08, ROOT_TO_HOLDER = 0x50, HOLDER_TO_CLIMATE = 0xF70, CLIMATE_CLOCK = 0x100, CLOCK_HOUR = 0x100;
+static const size_t WORLD_TO_ROOT = 0x08, ROOT_TO_HOLDER = 0x50, HOLDER_TO_CLIMATE = 0xF48, CLIMATE_CLOCK = 0x100, CLOCK_HOUR = 0x100;
 static const DWORD CLOCK_EVERY_MS = 250, CLOCK_RUNS_MS = 2000, CLOCK_NONE_MS = 90000;
 static const DWORD CLOCK_STANDS_MS = 60000, CLOCK_STANDS_AT_ZERO_MS = 240000;
 typedef float(__fastcall* HourFn)(uintptr_t);

@@ -3,6 +3,8 @@
 #include "addresses.h"
 #include "log.h"
 
+#include <ctype.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "MinHook.h"
@@ -149,6 +151,167 @@ void CharTableHookLoader(CharTableLoadedFn onLoaded)
 bool CharTableWriteEntry(uintptr_t entry, size_t offset, const void* data, size_t size)
 {
     return entry && SafeWrite(entry + offset, data, size);
+}
+
+// ---------------------------------------------------------------------------
+// The entry's fields, found by their names. The game's entry reader (rva 17DB0F0
+// on build 6B07E5E9) reads one field after another into the entry, and after each
+// read that fails it logs "CharacterInfo의 <field>를 읽어들이는데 실패했다": the
+// read's destination (lea rdx,[entry+X]) comes just before that message's lea.
+// The game update of 2026-11-26 moved most fields by 2 or 4 bytes (a header field
+// went, _interactionCategoryGroupInfoForPlayer came): with the old places the
+// women's values went into Kliff's appearance name and faction, and the game
+// took him for Damiane. The places of the known build are the fallback.
+// ---------------------------------------------------------------------------
+
+static const char* const GAME_FIELD_NAMES[CF_COUNT] = {
+    "_upperActionChartPackageGroupName", "_lowerActionChartPackageGroupName", "_characterGamePlayDataName",
+    "_skeletonName", "_skeletonVariationName", "_playerIndex", "_defaultActionActionIndex",
+    "_tribeInfoWrapper", "_characterTribeAndGenderString" };
+static const size_t KNOWN_FIELD_OFFSETS[CF_COUNT] = { 0x7A, 0x78, 0x8C, 0x86, 0x7E, 0x92, 0xE0, 0x74, 0x7C };
+static size_t g_fieldOffsets[CF_COUNT];
+static INIT_ONCE g_fieldsOnce = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK FindFields(PINIT_ONCE, PVOID, PVOID*)
+{
+    const unsigned char PREFIX[] = "CharacterInfo\xEC\x9D\x98 _";
+    const size_t PREFIX_LEN = sizeof(PREFIX) - 1;
+    uintptr_t module = (uintptr_t)GetModuleHandleW(NULL);
+    IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)(module + ((IMAGE_DOS_HEADER*)module)->e_lfanew);
+    uintptr_t message[CF_COUNT] = {};
+    int messages[CF_COUNT] = {};
+    uintptr_t ref[CF_COUNT] = {};
+    int refs[CF_COUNT] = {};
+    size_t found[CF_COUNT] = {};
+
+    // The messages, in the game's data.
+    IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
+
+    for (int i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sec)
+    {
+        if ((sec->Characteristics & IMAGE_SCN_MEM_EXECUTE) || !(sec->Characteristics & IMAGE_SCN_CNT_INITIALIZED_DATA))
+            continue;
+
+        const unsigned char* p = (const unsigned char*)(module + sec->VirtualAddress);
+        size_t n = sec->Misc.VirtualSize;
+
+        __try
+        {
+            for (size_t o = 0; o + PREFIX_LEN + 64 <= n; ++o)
+            {
+                if (p[o] != 'C' || memcmp(p + o, PREFIX, PREFIX_LEN) != 0)
+                    continue;
+
+                const char* name = (const char*)p + o + PREFIX_LEN - 1;
+
+                for (int f = 0; f < CF_COUNT; ++f)
+                {
+                    size_t len = strlen(GAME_FIELD_NAMES[f]);
+                    char after = name[len];
+
+                    if (memcmp(name, GAME_FIELD_NAMES[f], len) == 0 && !isalnum((unsigned char)after) && after != '_')
+                    {
+                        message[f] = (uintptr_t)(p + o);
+                        ++messages[f];
+                    }
+                }
+            }
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+        }
+    }
+
+    // Where the code takes each message's address (lea reg,[rip+x]), and the read
+    // before it.
+    sec = IMAGE_FIRST_SECTION(nt);
+
+    for (int i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sec)
+    {
+        if (!(sec->Characteristics & IMAGE_SCN_MEM_EXECUTE) || (sec->Characteristics & IMAGE_SCN_MEM_WRITE))
+            continue;
+
+        const unsigned char* p = (const unsigned char*)(module + sec->VirtualAddress);
+        size_t n = sec->Misc.VirtualSize;
+
+        __try
+        {
+            for (size_t o = 0x40; o + 7 <= n; ++o)
+            {
+                if (p[o + 1] != 0x8D || (p[o] != 0x48 && p[o] != 0x4C) || (p[o + 2] & 0xC7) != 0x05)
+                    continue;
+
+                uintptr_t target = (uintptr_t)(p + o + 7) + *(const int32_t*)(p + o + 3);
+
+                for (int f = 0; f < CF_COUNT; ++f)
+                {
+                    if (!message[f] || target != message[f])
+                        continue;
+
+                    ref[f] = (uintptr_t)(p + o);
+                    ++refs[f];
+
+                    // The nearest lea rdx,[reg+disp] before it (disp8 or disp32).
+                    found[f] = 0;
+
+                    for (size_t q = o - 1; q > o - 0x40; --q)
+                    {
+                        unsigned char m = p[q + 2], mod = m >> 6, reg = (m >> 3) & 7, rm = m & 7;
+
+                        if (p[q] != 0x48 || p[q + 1] != 0x8D || reg != 2 || (mod != 1 && mod != 2) || rm == 4 || rm == 5)
+                            continue;
+
+                        intptr_t d = mod == 1 ? (intptr_t)(int8_t)p[q + 3] : (intptr_t)*(const int32_t*)(p + q + 3);
+
+                        if (d > 0 && d < 0x400)
+                            found[f] = (size_t)d;
+
+                        break;
+                    }
+                }
+            }
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+        }
+    }
+
+    bool known = AddressesKnownBuild();
+    int same = 0, moved = 0, missing = 0;
+    char text[512] = "";
+
+    for (int f = 0; f < CF_COUNT; ++f)
+    {
+        size_t got = messages[f] == 1 && refs[f] == 1 ? found[f] : 0;
+        g_fieldOffsets[f] = got ? got : (known ? KNOWN_FIELD_OFFSETS[f] : 0);
+
+        char one[96];
+        sprintf_s(one, " %s +0x%zX%s", GAME_FIELD_NAMES[f], g_fieldOffsets[f],
+                  !got ? " (not found)" : got != KNOWN_FIELD_OFFSETS[f] ? " (moved)" : "");
+        strcat_s(text, one);
+
+        if (!got)
+            ++missing;
+        else if (got != KNOWN_FIELD_OFFSETS[f])
+            ++moved;
+        else
+            ++same;
+    }
+
+    if (missing || moved)
+        Log("character table fields: %d as known, %d moved, %d not found%s:%s", same, moved, missing,
+            missing && !known ? " (left alone)" : "", text);
+    else
+        Log("character table fields: found where expected (player index +0x%zX, skeleton +0x%zX, action +0x%zX)",
+            g_fieldOffsets[CF_PLAYER_INDEX], g_fieldOffsets[CF_SKELETON], g_fieldOffsets[CF_DEFAULT_ACTION]);
+
+    return TRUE;
+}
+
+size_t CharTableFieldOffset(int field)
+{
+    InitOnceExecuteOnce(&g_fieldsOnce, FindFields, NULL, NULL);
+    return field >= 0 && field < CF_COUNT ? g_fieldOffsets[field] : 0;
 }
 
 uintptr_t CharTableEntry(int index)
@@ -368,32 +531,41 @@ int CharTableCount()
     return g_count;
 }
 
+static bool FieldsKnown()
+{
+    for (int f = 0; f <= CF_DEFAULT_ACTION; ++f)
+        if (!CharTableFieldOffset(f))
+            return false;
+
+    return true;
+}
+
 bool CharTableRead(int index, CharacterFields* out)
 {
-    uintptr_t e = Entry(index);
+    uintptr_t e = FieldsKnown() ? Entry(index) : 0;
 
     return e &&
-        SafeRead(e + 0x7C, &out->appearance, 2) &&
-        SafeRead(e + 0x7A, &out->prefab, 2) &&
-        SafeRead(e + 0x8E, &out->skeleton, 2) &&
-        SafeRead(e + 0x88, &out->lookup24, 2) &&
-        SafeRead(e + 0x80, &out->lookup25, 2) &&
-        SafeRead(e + 0x94, &out->f36, 2) &&
-        SafeRead(e + 0xE0, &out->action, 4);
+        SafeRead(e + CharTableFieldOffset(CF_UPPER_CHART), &out->appearance, 2) &&
+        SafeRead(e + CharTableFieldOffset(CF_LOWER_CHART), &out->prefab, 2) &&
+        SafeRead(e + CharTableFieldOffset(CF_GAMEPLAY_DATA), &out->skeleton, 2) &&
+        SafeRead(e + CharTableFieldOffset(CF_SKELETON), &out->lookup24, 2) &&
+        SafeRead(e + CharTableFieldOffset(CF_SKELETON_VARIATION), &out->lookup25, 2) &&
+        SafeRead(e + CharTableFieldOffset(CF_PLAYER_INDEX), &out->f36, 2) &&
+        SafeRead(e + CharTableFieldOffset(CF_DEFAULT_ACTION), &out->action, 4);
 }
 
 bool CharTableWrite(int index, const CharacterFields& f)
 {
-    uintptr_t e = Entry(index);
+    uintptr_t e = FieldsKnown() ? Entry(index) : 0;
 
     return e &&
-        SafeWrite(e + 0x7C, &f.appearance, 2) &&
-        SafeWrite(e + 0x7A, &f.prefab, 2) &&
-        SafeWrite(e + 0x8E, &f.skeleton, 2) &&
-        SafeWrite(e + 0x88, &f.lookup24, 2) &&
-        SafeWrite(e + 0x80, &f.lookup25, 2) &&
-        SafeWrite(e + 0x94, &f.f36, 2) &&
-        SafeWrite(e + 0xE0, &f.action, 4);
+        SafeWrite(e + CharTableFieldOffset(CF_UPPER_CHART), &f.appearance, 2) &&
+        SafeWrite(e + CharTableFieldOffset(CF_LOWER_CHART), &f.prefab, 2) &&
+        SafeWrite(e + CharTableFieldOffset(CF_GAMEPLAY_DATA), &f.skeleton, 2) &&
+        SafeWrite(e + CharTableFieldOffset(CF_SKELETON), &f.lookup24, 2) &&
+        SafeWrite(e + CharTableFieldOffset(CF_SKELETON_VARIATION), &f.lookup25, 2) &&
+        SafeWrite(e + CharTableFieldOffset(CF_PLAYER_INDEX), &f.f36, 2) &&
+        SafeWrite(e + CharTableFieldOffset(CF_DEFAULT_ACTION), &f.action, 4);
 }
 
 int CharTableIndexOf(const char* name)

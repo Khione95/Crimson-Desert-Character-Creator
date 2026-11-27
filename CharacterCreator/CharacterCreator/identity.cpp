@@ -867,20 +867,26 @@ static const GenderEntry GENDER_ENTRIES[] =
 
 static const int ENTRY_COUNT = sizeof(GENDER_ENTRIES) / sizeof(GENDER_ENTRIES[0]);
 
-// Field offsets in an entry (see chartable.h). Since the 2026-10-30 update the
-// clones keep their action in the same field as everyone (before, at +0x1E0).
-// Tribe and wearer are in no entry's mask, and their places were not looked up
-// again after the update.
-struct FieldInfo { int flag; size_t offset; size_t size; };
-static const FieldInfo FIELDS[] =
+// The fields in an entry, by the game's names (chartable.h); their places are
+// found in the game's code when the plugin starts (IdentityInit). Since the
+// 2026-10-30 update the clones keep their action in the same field as everyone
+// (before, at +0x1E0). Tribe and wearer are in no entry's mask. A field whose
+// place is not known (offset 0) is never read or written.
+struct FieldInfo { int flag; int field; size_t size; size_t offset; };
+static FieldInfo FIELDS[] =
 {
-    { F_APPEARANCE, 0x7C, 2 }, { F_PREFAB, 0x7A, 2 }, { F_SKELETON, 0x8E, 2 }, { F_LOOKUP24, 0x88, 2 },
-    { F_LOOKUP25, 0x80, 2 }, { F_F36, 0x94, 2 }, { F_ACTION, 0xE0, 4 }, { F_WEIGHT, 0xE0, 4 },
-    { F_TRIBE, 0xA4, 4 }, { F_WEARER, 0xAC, 2 },
+    { F_APPEARANCE, CF_UPPER_CHART, 2 }, { F_PREFAB, CF_LOWER_CHART, 2 }, { F_SKELETON, CF_GAMEPLAY_DATA, 2 },
+    { F_LOOKUP24, CF_SKELETON, 2 }, { F_LOOKUP25, CF_SKELETON_VARIATION, 2 }, { F_F36, CF_PLAYER_INDEX, 2 },
+    { F_ACTION, CF_DEFAULT_ACTION, 4 }, { F_WEIGHT, CF_DEFAULT_ACTION, 4 }, { F_TRIBE, CF_TRIBE, 2 },
+    { F_WEARER, CF_TRIBE_GENDER, 2 },
 };
 
 static const int FIELD_COUNT = sizeof(FIELDS) / sizeof(FIELDS[0]);
-static const int ACTION_FIELD = 6, SKELETON_FIELD = 2;
+static const int ACTION_FIELD = 6, SKELETON_FIELD = 2, PLAYER_INDEX_FIELD = 5;
+
+// What tells that the places are right: the player index of Kliff and Damian,
+// and Damian's action (hashlittle("phw")).
+static const uint32_t KLIFF_PLAYER_INDEX = 1, DAMIAN_PLAYER_INDEX = 2, DAMIAN_ACTION = 0x4CB714A1;
 
 struct EntryValues
 {
@@ -900,7 +906,10 @@ static LONG g_appliedVersion = 0;
 static uint32_t ReadField(int index, const FieldInfo& f)
 {
     uint32_t v = 0;
-    CharTableReadRaw(index, f.offset, &v, f.size);
+
+    if (f.offset)
+        CharTableReadRaw(index, f.offset, &v, f.size);
+
     return v;
 }
 
@@ -945,6 +954,21 @@ static TableState PrepareTable()
 
         logged = true;
         return TABLE_LATER;
+    }
+
+    // The fields are not where the plugin looks (a game update moved them, as the
+    // update of 2026-11-26 did): writing there would change other fields - Kliff
+    // got Damiane's appearance name and faction, and the game took him for her.
+    // (Kliff's may be Damian's already: Female Animations.field.json, below.)
+    if (!FIELDS[PLAYER_INDEX_FIELD].offset || !FIELDS[ACTION_FIELD].offset ||
+        (kliff->own[PLAYER_INDEX_FIELD] != KLIFF_PLAYER_INDEX && kliff->own[PLAYER_INDEX_FIELD] != DAMIAN_PLAYER_INDEX) ||
+        damian->own[PLAYER_INDEX_FIELD] != DAMIAN_PLAYER_INDEX || damian->own[ACTION_FIELD] != DAMIAN_ACTION)
+    {
+        Log("gender: the character table's fields are not where expected (player index +0x%zX: Kliff %u, Damian %u; "
+            "action +0x%zX: Damian %08X) - genders left as the game has them",
+            FIELDS[PLAYER_INDEX_FIELD].offset, kliff->own[PLAYER_INDEX_FIELD], damian->own[PLAYER_INDEX_FIELD],
+            FIELDS[ACTION_FIELD].offset, damian->own[ACTION_FIELD]);
+        return TABLE_LEFT;
     }
 
     if (kliff->own[SKELETON_FIELD] == damian->own[SKELETON_FIELD])
@@ -1086,7 +1110,7 @@ static void ApplyGenders()
 
         for (int f = 0; f < FIELD_COUNT; ++f)
         {
-            if (!(g.mask & FIELDS[f].flag))
+            if (!(g.mask & FIELDS[f].flag) || !FIELDS[f].offset)
                 continue;
 
             bool moves = FIELDS[f].flag == F_ACTION || FIELDS[f].flag == F_WEIGHT;
@@ -1298,6 +1322,10 @@ void IdentityInit(const char* folder, const MenuData* data)
 
     sprintf_s(g_filterPath, "%s\\genderfields.txt", folder);
     LoadGenderFilter();
+
+    for (FieldInfo& f : FIELDS)
+        f.offset = CharTableFieldOffset(f.field);
+
     CharTableHookLoader(&EntryMade);
 
     if (!PartDisabled("parser"))

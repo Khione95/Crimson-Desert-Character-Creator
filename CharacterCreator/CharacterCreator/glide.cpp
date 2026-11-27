@@ -132,6 +132,12 @@ static uint32_t __cdecl ChooseType(uintptr_t component, uintptr_t holder)
     if (ch < 0 || (ch == CHAR_OONGKA && id == OONGKA_KEEPS))
         return type;
 
+    // Once a character: who glides, with which type (a test's log shows it).
+    static volatile LONG logged[CHARACTER_COUNT];
+
+    if (glide && InterlockedExchange(&logged[ch], 1) == 0)
+        Log("glide: %S glides their own way (type %08X, the gender's %08X)", CHARACTER_NAMES[ch], OWN_TYPE[ch], type);
+
     return OWN_TYPE[ch];
 }
 
