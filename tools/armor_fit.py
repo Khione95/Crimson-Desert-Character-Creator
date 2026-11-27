@@ -26,7 +26,7 @@ import skeleton_helpers
 from pab import read_pab
 
 MALE_BODY = 'character/model/1_pc/1_phm/nude/cd_phm_00_nude_00_0001.pac'
-FEMALE_BODY = 'character/model/1_pc/2_phw/nude/cd_phw_00_nude_00_0001.pac'
+FEMALE_BODY = 'character/model/1_pc/2_phw/nude/phw_00_nude_00_0001.pac'   # the game's name since 2026-10-30
 
 NEAREST = 8             # body points averaged per armor vertex
 SMOOTHING = 10          # passes over the body's difference field

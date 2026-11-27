@@ -226,7 +226,7 @@ RACE_ORDER = ['phm', 'phw', 'pom', 'pow', 'pdm', 'pdw', 'pgm', 'pgw', 'ptm', '']
 FOLDER_ORDER = ['Human Male', 'Human Female', 'Orc Male', 'Orc Female',
                 'Dwarf Male', 'Dwarf Female', 'Goblin Male', 'Goblin Female']
 
-VERSION = '9.1.44'
+VERSION = '9.1.45'
 # Body scales that replace the source's: its goblin woman (0.50) was about half
 # a goblin man's height; 0.88 as for the goblin man.
 BASE_SCALE_FIXES = {'Goblin Female': '0.88'}
@@ -234,8 +234,12 @@ BASE_SCALE_FIXES = {'Goblin Female': '0.88'}
 # copies, zz_..., and this package's head copies): made from the game's
 # current table and Female Armor Fit's rules (shared_base_table), so the two
 # packages stay one table across game updates.
-# Female Armor Fit's rules (of its 1.0.5 build, game_data/faf_rules_1.0.5.xml, written by faf_port.py).
-ARMOR_FIT_RULES = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'game_data', 'faf_rules_1.0.5.xml')
+# Female Armor Fit's rules (game_data/faf_rules_<version>.xml, written by faf_port.py): its 1.0.5
+# build's and the newest, together, so the table only grows. Until 2026-11-27 only 1.0.5's were
+# read: copies faf_port added later (the helmet the game renamed cd_phm_00_hel_0202_w, two cloth
+# caps) had rules but no record. Put the newest here after each faf_port run.
+ARMOR_FIT_RULES = [os.path.join(os.path.dirname(os.path.abspath(__file__)), 'game_data', f'faf_rules_{v}.xml')
+                   for v in ('1.0.5', '1.0.12')]
 SHARED_BASE_TABLE = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'cache', 'shared_base_table.pappt')
 # Other tables the plugin counts as the package's (none since the shared
 # table is made this way).
@@ -249,10 +253,12 @@ def shared_base_table():
     import pappt
     table = game_files.read(next(game_files.entries(r'^character/bin__/partprefabtable\.pappt$')))
     copies = {}
-    if os.path.exists(ARMOR_FIT_RULES):
+    for rules in ARMOR_FIT_RULES:
+        if not os.path.exists(rules):
+            raise SystemExit(f'missing {rules} (faf_port.py writes it)')
         for source, target in re.findall(r'<Condition SourcePartPrefab="([^"]+)">\s*<If Type="Match" TargetPartPrefab="(zz_[^"]+)"',
-                                         open(ARMOR_FIT_RULES, encoding='utf-8-sig').read()):
-            copies[source] = target
+                                         open(rules, encoding='utf-8-sig').read()):
+            copies.setdefault(source, target)
     # The DLC's armor copies, their records from the DLC's own table.
     import faf_dlc_women
     import game_dlc
